@@ -42,14 +42,33 @@ Names match case-insensitively. For repeated scalar names the last occurrence
 wins, including across case aliases. Empty ordinary scalars leave the existing
 value unchanged. Slices follow Gorilla's native binding behavior.
 
-The only query tag is `query:"single"`. It rejects more than one occurrence,
-including empty values and case aliases, with `max=1`. The decoder rejects
-unknown names, nested paths and ambiguous or unsupported DTO metadata. Invalid
-DTO metadata is an ordinary programming error. Validation failures are native
+Use `query:"first"` on scalar fields to select the first occurrence, including
+empty values. An empty first ordinary scalar retains the existing default.
+`query:"single"` rejects repeated names with `max=1`, including empty values
+and case aliases. The decoder rejects unknown names, undeclared nested paths,
+and ambiguous or unsupported DTO metadata. Invalid DTO metadata is an ordinary
+programming error. Validation failures are native
 `validator.ValidationErrors` and can be converted with `Violations`. A decoding
 failure may partially populate the destination, which must be discarded.
 
-A `QueryError` reports the field, declared constraint, and native cause.
+To accept an exact external name containing brackets or dots, declare it with
+`queryname`. The decoder still uses the flat `json` name or Go field name
+internally.
+
+```go
+type priceQuery struct {
+    Minimum int `json:"minimum" queryname:"filter[price.min]" query:"first"`
+}
+```
+
+This field accepts only `filter[price.min]`, with exact case. Explicit names
+replace implicit names and cannot be empty. Declare `queryname` on individual
+fields of a flattened embedded DTO. All external names must be unambiguous,
+including across embeddings. Two explicit names may differ only in case.
+Internal binding names must remain distinct even when ignoring case. The decoder
+passes values to Gorilla without splitting them on commas.
+
+A `QueryError` reports the declared external field name, constraint, and native cause.
 `Unwrap` returns the native parse or binding error unchanged. Gorilla returns a
 `schema.MultiError`, which does not itself unwrap its contained errors. Complete
 validator registration before concurrent use.
