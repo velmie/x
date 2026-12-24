@@ -43,7 +43,12 @@ func newRequestInstruments(meter metric.Meter, countName string, durationName st
 	if err != nil {
 		return requestInstruments{}, fmt.Errorf("create %s counter: %w", countName, err)
 	}
-	duration, err := meter.Float64Histogram(durationName, metric.WithUnit("s"))
+	duration, err := meter.Float64Histogram(
+		durationName,
+		metric.WithUnit("s"),
+		// The boundaries of the OpenTelemetry HTTP semantic conventions, in seconds.
+		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10),
+	)
 	if err != nil {
 		return requestInstruments{}, fmt.Errorf("create %s histogram: %w", durationName, err)
 	}

@@ -6,8 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/velmie/x/svc/otelx"
 	"github.com/velmie/x/svc/otelx/otelhttpx"
@@ -555,4 +558,86 @@ func TestBoundedTransportRemoteErrorStatus(t *testing.T) {
 			},
 		)
 	}
+}
+
+func TestBoundedDurationBuckets(t *testing.T) {
+	policy, err := otelx.NewPropagation(otelx.PropagationPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		elapsed time.Duration
+		lower   float64
+		upper   float64
+	}{
+		{elapsed: 30 * time.Millisecond, lower: 0.025, upper: 0.05},
+		{elapsed: 4 * time.Second, lower: 2.5, upper: 5},
+	} {
+		t.Run(tc.elapsed.String(), func(t *testing.T) {
+			// The bubble's fake clock makes each request last exactly as long as the sleep.
+			synctest.Test(t, func(t *testing.T) {
+				_, tracer, reader, meter := profileSignals(t)
+				handler, err := otelhttpx.NewHandler(
+					http.HandlerFunc(func(http.ResponseWriter, *http.Request) { time.Sleep(tc.elapsed) }),
+					otelhttpx.HandlerConfig{
+						Operation:  "books.get",
+						Route:      "/books/{id}",
+						Tracer:     tracer,
+						Meter:      meter,
+						Propagator: policy,
+					},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				transport, err := otelhttpx.NewTransport(
+					roundTripFunc(func(*http.Request) (*http.Response, error) {
+						time.Sleep(tc.elapsed)
+						return &http.Response{StatusCode: http.StatusOK}, nil
+					}),
+					otelhttpx.TransportConfig{
+						Operation:  "peer.fetch",
+						Tracer:     tracer,
+						Meter:      meter,
+						Propagator: policy,
+					},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/books/1", nil))
+				if _, err := transport.RoundTrip(httptest.NewRequest(http.MethodGet, "https://example.test/", nil)); err != nil {
+					t.Fatal(err)
+				}
+				assertDurationBucket(t, reader, "http.server.request.duration", tc.lower, tc.upper)
+				assertDurationBucket(t, reader, "http.client.request.duration", tc.lower, tc.upper)
+			})
+		})
+	}
+}
+
+func assertDurationBucket(t *testing.T, reader *sdkmetric.ManualReader, name string, lower float64, upper float64) {
+	t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &data); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range data.ScopeMetrics {
+		for _, measurement := range scope.Metrics {
+			if measurement.Name != name {
+				continue
+			}
+			histogram, ok := measurement.Data.(metricdata.Histogram[float64])
+			if !ok || len(histogram.DataPoints) != 1 {
+				t.Fatalf("unexpected histogram: %v", measurement)
+			}
+			point := histogram.DataPoints[0]
+			bucket := slices.Index(point.BucketCounts, 1)
+			if bucket < 1 || bucket >= len(point.Bounds) || point.Bounds[bucket-1] != lower || point.Bounds[bucket] != upper {
+				t.Fatalf("%s: bucket=%d bounds=%v, want the bucket from %v to %v", name, bucket, point.Bounds, lower, upper)
+			}
+			return
+		}
+	}
+	t.Fatalf("%s is missing", name)
 }

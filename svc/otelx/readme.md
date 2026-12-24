@@ -338,6 +338,9 @@ The profile creates only these instruments:
 | `http.client.requests` | One `RoundTrip` invocation |
 | `http.client.request.duration` | `RoundTrip` entry through response headers or error, in seconds |
 
+Both histograms use the bucket boundaries of the OpenTelemetry HTTP semantic conventions, from 0.005 to 10 seconds. A
+service that calls `Open` can choose other boundaries with a `sdkmetric.View` in `Views`.
+
 Attributes are the fixed operation and route, normalized method, observed status, and bounded failure type where
 applicable. A transport error uses `transport_failed`; HTTP status 400 or higher sets client span status `remote_error`.
 A server status 500 or higher sets `server_error`; ordinary 4xx does not. An interrupted handler uses `handler_aborted`.
