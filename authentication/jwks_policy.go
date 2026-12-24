@@ -12,12 +12,12 @@ import (
 	"fmt"
 
 	"filippo.io/edwards25519"
-	"github.com/go-jose/go-jose/v3"
+	"github.com/go-jose/go-jose/v4"
 )
 
 // JWKSVerificationPolicy opts into public JWT verification keys. Supported
 // algorithms are RS256/384/512, PS256/384/512, ES256/384/512, and EdDSA (Ed25519).
-// RSA keys must be at least 2048 bits. A key without alg must match exactly one
+// RSA keys must have 2048 to 4096 bits. A key without alg must match exactly one
 // allowed algorithm. Key usage metadata, when present, must permit verification.
 type JWKSVerificationPolicy struct {
 	// AllowedAlgorithms must contain at least one supported algorithm.
@@ -319,12 +319,16 @@ func validateVerificationKey(key crypto.PublicKey, fields map[string]json.RawMes
 			return rejectedJWK("validate", "invalid_rsa_key", "e", nil)
 		}
 	case *ecdsa.PublicKey:
-		if key.Curve == nil || key.X == nil || key.Y == nil || !key.Curve.IsOnCurve(key.X, key.Y) {
+		if key.Curve == nil || key.X == nil || key.Y == nil {
 			return rejectedJWK("validate", "invalid_ec_key", "", nil)
 		}
+		// ECDH reports a point that is not on the curve.
+		if _, err := key.ECDH(); err != nil {
+			return rejectedJWK("validate", "invalid_ec_key", "", err)
+		}
 	case ed25519.PublicKey:
-		// The JWK decoder copies x into a fixed-size slice, padding or truncating
-		// invalid lengths. Validate the encoded material before trusting that slice.
+		// The JWK decoder checks only the length of x. Check that the encoded
+		// material is a canonical curve point before trusting the key.
 		var coordinate string
 		if err := json.Unmarshal(fields["x"], &coordinate); err != nil {
 			return rejectedJWK("validate", "invalid_ed25519_key", "x", err)

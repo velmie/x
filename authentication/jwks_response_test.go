@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-jose/go-jose/v4"
 )
 
 func TestJWKSInvalidResponsePreservesKeys(t *testing.T) {
@@ -95,7 +97,8 @@ func TestJWKSDiagnosticsPreserveCauseText(t *testing.T) {
 			if tc.failure != nil && (!errors.Is(err, tc.failure) || !strings.Contains(message, tc.failure.Error())) {
 				t.Errorf("original cause lost: %v", err)
 			}
-			if tc.name == "key decode" && !strings.Contains(message, "unknown json web key type 'sensitive-token'") {
+			if tc.name == "key decode" &&
+				(!errors.Is(err, jose.ErrUnsupportedKeyType) || !strings.Contains(message, jose.ErrUnsupportedKeyType.Error())) {
 				t.Errorf("key parsing cause text lost: %v", err)
 			}
 			if tc.name == "status" && strings.Contains(message, tc.body) {
