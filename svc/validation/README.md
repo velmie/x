@@ -124,6 +124,33 @@ root must have the validated root struct's type, as a value or pointer. Paths ca
 and parameters can contain rule configuration, so ensure both are safe to expose.
 An `InvalidValidationError` is a programming failure, not a field violation.
 
+## JSON type violations
+
+`DecodeJSON` returns the `encoding/json` error when a value has the wrong type.
+Pass that error to `TypeViolation` to name the field:
+
+```go
+if violation, ok := validation.TypeViolation(&input, err); ok {
+    return []apperror.Violation{violation}
+}
+```
+
+For `{"lines":[{"quantity":"2"}]}` the violation has the field
+`lines[0].quantity`, the rule `type` and the parameter `integer`. The path is the
+one that `Violations` gives for the same field. The parameter is the expected type:
+`string`, `integer`, `number`, `boolean`, `array` or `object`. A number that is out
+of range or has a fraction also violates `integer`. The rejected value is never included.
+
+`TypeViolation` returns false for every other error. It also returns false for a
+type error whose field `encoding/json` does not identify: inside a map, an interface
+or a type with its own `UnmarshalJSON`, with the `,string` option, or with a dot in
+the name. Report these as an error of the whole body. Before Go 1.27 a field inside
+an array or a nested object is not named either.
+
+The destination must be a named struct type. A nested type with its own
+`UnmarshalJSON` must not decode a type of the same name, because then its error
+can name a field of the destination.
+
 ## Field diagnostics
 
 A zero `Error` collects native validation failures with `AddStruct` and plain

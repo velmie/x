@@ -1,8 +1,8 @@
 // Package validation provides declarative validation and strict decoding.
 // DecodeQuery binds flat URL queries to tagged DTOs and validates them using
 // a caller-configured validator. FromStruct converts validator failures into
-// field diagnostics, Error collects checks, Invalid reports one plain-Go check,
-// and At prefixes paths.
+// field diagnostics, TypeViolation names the field of a JSON type error, Error
+// collects checks, Invalid reports one plain-Go check, and At prefixes paths.
 package validation
 
 import (
