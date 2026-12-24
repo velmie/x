@@ -69,7 +69,7 @@ Both source types support algorithm-aware lookup. Custom key sources can impleme
 `KeySource`, and may also implement `FetchPublicKeyForAlgorithm` to enforce
 metadata. The application composes trust and claim policy separately.
 
-Diagnostic callbacks receive original causes. This package requires Go 1.20 and
+Diagnostic callbacks receive original causes. This package requires Go 1.24 and
 retains its existing constructors and options.
 
 ## Short introduction
@@ -314,11 +314,16 @@ options := authentication.JWKSOptions{
 }
 ```
 
-The policy accepts public RSA keys of at least 2048 bits, EC keys on the matching
+The policy accepts public RSA keys of 2048 to 4096 bits, EC keys on the matching
 NIST curve, and Ed25519 keys that encode canonical curve points of non-small order. Supported algorithms
 are RS256/384/512, PS256/384/512, ES256/384/512, and EdDSA (Ed25519). Private and
 symmetric key material is rejected for verification candidates. A nil policy
 preserves legacy key acceptance, including symmetric keys.
+
+With or without a policy, a decoded RSA key must not exceed 4096 bits, and key
+parameters must use base64url without padding. One key that breaks these rules
+rejects the whole response. With a policy, keys excluded by their usage or
+algorithm are not decoded.
 
 When present, `use` must allow signatures and `key_ops` must include `verify`.
 Duplicate operations, conflicting usage metadata, and malformed metadata reject
