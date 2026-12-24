@@ -140,6 +140,34 @@ Use `IsDuplicateKey(err)` to identify MySQL duplicate primary or unique key erro
 It recognizes error 1062 only; error text is not inspected.
 Keep the original error in the chain when mapping it to an application error. See `ExampleIsDuplicateKey`.
 
+## Concurrent migrations
+
+`MigrationLocker` lets several service instances start their [Goose](https://github.com/pressly/goose) migrations at the
+same time. One instance applies them, and the others wait and then find nothing to do.
+
+```go
+provider, err := goose.NewProvider(
+    goose.DialectMySQL,
+    db,
+    files,
+    goose.WithSessionLocker(mysql.MigrationLocker{}),
+)
+```
+
+- The lock is a MySQL `GET_LOCK` on the connection that runs the SQL migrations. It needs no table and no second
+  connection, and MySQL frees it when the connection closes.
+- Only the context limits the wait. Set a deadline on it if an instance must not wait for a long migration.
+- Each database has its own lock, `goose_migrations:<database>`. A database name longer than 47 characters is replaced
+  with the first 32 characters of its SHA-256.
+- `SELECT IS_USED_LOCK('goose_migrations:bookstore')` returns the ID of the connection that holds the lock. If its host
+  disappeared without closing the connection, free the lock with `KILL <ID>`.
+- `GET_LOCK` works within one MySQL server. Run all migrations of a database on the same primary.
+- `Status` and `GetDBVersion` of the Goose provider take the same lock, so they also wait for a running migration.
+- The lock protects SQL migrations and Go migrations with a transaction: they run on the connection that holds it, so
+  they fail when the lock is lost. Goose runs a Go migration without a transaction on another connection of the pool. It
+  needs at least two open connections. If the idle connection with the lock closes meanwhile, a second instance can run
+  the same migration at the same time, so keep `wait_timeout` and proxy idle timeouts longer than such a migration.
+
 ## Integration tests
 
 Unit tests run with `go test ./...`. The `integration` build tag adds real MySQL checks for pool limits, session
@@ -149,6 +177,9 @@ TLS 1.2 and 1.3 enabled and a certificate valid for `localhost`. Prepare the fic
 Set `MYSQL_INTEGRATION_HOST`, `MYSQL_INTEGRATION_PORT`, and `MYSQL_INTEGRATION_CA`,
 then run `go test -race -tags integration ./...`. Set `MYSQL_INTEGRATION_IPV6_HOST` to an unbracketed IPv6 address to
 also exercise IPv6. Tests skip when the fixture is not configured. Never target a production server.
+
+The isolated [`examples`](examples/) module checks `MigrationLocker` with Goose. Run
+`GOWORK=off go test -race -tags integration ./...` there to start a disposable MySQL container. Docker is required.
 
 ### Configuration validation errors
 
