@@ -39,12 +39,18 @@ defer cancel()
 return errors.Join(runErr, runtime.Shutdown(shutdownCtx))
 ```
 
-The `batch_timeout` (default `100ms`) controls span batch delay.
-`metric_interval` (default `1s`) controls periodic OTLP metric export and is
+The `batch_timeout` (default `5s`) controls span batch delay.
+`metric_interval` (default `60s`) controls periodic OTLP metric export and is
 unused in Prometheus mode, where scrapes drive collection, and
 `export_timeout` (default `1s`) bounds each span and metric export, the
 collector HTTP client, and the gRPC exporter. Zero uses the default and
 negative values are rejected.
+
+The first two defaults are those of the OpenTelemetry SDK. A killed process
+loses the telemetry recorded since the last export. Where signals must arrive
+quickly, for example in a local environment, set `OTELX_BATCH_TIMEOUT=100ms`
+and `OTELX_METRIC_INTERVAL=1s`. Every failed export reports an error, so short
+intervals also produce more errors while the collector is down.
 
 Use `ValidateServiceSetup(cfg.Telemetry, res)` to check the service configuration,
 resource identity, environment, and propagation without starting telemetry. It

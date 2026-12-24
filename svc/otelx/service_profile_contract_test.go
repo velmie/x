@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/velmie/x/svc/confload"
@@ -85,7 +87,7 @@ func TestServiceTimingDefaultsAndNegativeValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.BatchTimeout != 100*time.Millisecond || cfg.MetricInterval != time.Second || cfg.ExportTimeout != time.Second {
+	if cfg.BatchTimeout != 5*time.Second || cfg.MetricInterval != time.Minute || cfg.ExportTimeout != time.Second {
 		t.Fatalf("defaults: %+v", cfg)
 	}
 	base := otelx.ServiceConfig{
@@ -126,71 +128,91 @@ func TestServiceTimingDefaultsAndNegativeValues(t *testing.T) {
 
 func TestServiceExportIntervals(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		interval time.Duration
-		timeout  time.Duration
+		name           string
+		batchTimeout   time.Duration
+		metricInterval time.Duration
+		wantTraces     time.Duration
+		wantMetrics    time.Duration
 	}{
 		{
-			name:    "defaults",
-			timeout: 3 * time.Second,
+			name:        "defaults",
+			wantTraces:  5 * time.Second,
+			wantMetrics: time.Minute,
 		},
 		{
-			name:     "configured",
-			interval: 25 * time.Millisecond,
-			timeout:  900 * time.Millisecond,
+			name:           "configured",
+			batchTimeout:   100 * time.Millisecond,
+			metricInterval: time.Second,
+			wantTraces:     100 * time.Millisecond,
+			wantMetrics:    time.Second,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) { testServiceExportIntervals(t, tc.interval, tc.timeout) })
-	}
-}
-
-func testServiceExportIntervals(t *testing.T, interval, deadline time.Duration) {
-	requests := make(chan string, 10)
-	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case requests <- r.URL.Path:
-		default:
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(collector.Close)
-	cfg := otelx.ServiceConfig{
-		Enabled:        true,
-		TraceProtocol:  "http",
-		Endpoint:       strings.TrimPrefix(collector.URL, "http://"),
-		LocalPlaintext: true,
-		Environment:    "test",
-		SampleRatio:    1,
-		BatchTimeout:   interval,
-		MetricInterval: interval,
-	}
-	res := resource.NewSchemaless(attribute.String("service.name", "test"), attribute.String("service.version", "1"))
-	rt, err := otelx.SetupService(t.Context(), cfg, res)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := rt.Shutdown(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
-	_, span := rt.TracerProvider.Tracer("test").Start(t.Context(), "span")
-	span.End()
-	counter, err := rt.MeterProvider.Meter("test").Int64Counter("counter")
-	if err != nil {
-		t.Fatal(err)
-	}
-	counter.Add(t.Context(), 1)
-	seen := map[string]bool{}
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
-	for !seen["/v1/traces"] || !seen["/v1/metrics"] {
-		select {
-		case path := <-requests:
-			seen[path] = true
-		case <-timer.C:
-			t.Fatalf("periodic exports missing: %v", seen)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			// The collector stays outside the bubble, because its open listener would stop the fake clock.
+			var traces, metrics atomic.Int64
+			collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/traces":
+					traces.Add(1)
+				case "/v1/metrics":
+					metrics.Add(1)
+				}
+				// An idle connection would stop the fake clock as well.
+				w.Header().Set("Connection", "close")
+			}))
+			defer collector.Close()
+			synctest.Test(t, func(t *testing.T) {
+				rt, err := otelx.SetupService(
+					t.Context(),
+					otelx.ServiceConfig{
+						Enabled:        true,
+						TraceProtocol:  "http",
+						Endpoint:       strings.TrimPrefix(collector.URL, "http://"),
+						LocalPlaintext: true,
+						Environment:    "test",
+						SampleRatio:    1,
+						BatchTimeout:   tc.batchTimeout,
+						MetricInterval: tc.metricInterval,
+					},
+					exportResource(),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := rt.Shutdown(context.Background()); err != nil {
+						t.Error(err)
+					}
+				}()
+				started := time.Now()
+				produceExport(t, rt)
+				for _, signal := range []struct {
+					name    string
+					exports *atomic.Int64
+					want    time.Duration
+				}{
+					{
+						name:    "traces",
+						exports: &traces,
+						want:    tc.wantTraces,
+					},
+					{
+						name:    "metrics",
+						exports: &metrics,
+						want:    tc.wantMetrics,
+					},
+				} {
+					time.Sleep(time.Until(started.Add(signal.want - time.Millisecond)))
+					if got := signal.exports.Load(); got != 0 {
+						t.Errorf("%s: %d exports before %v", signal.name, got, signal.want)
+					}
+					time.Sleep(2 * time.Millisecond)
+					if got := signal.exports.Load(); got != 1 {
+						t.Errorf("%s: %d exports after %v, want 1", signal.name, got, signal.want)
+					}
+				}
+			})
+		})
 	}
 }
 
