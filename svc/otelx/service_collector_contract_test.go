@@ -2,6 +2,7 @@ package otelx_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -53,6 +54,48 @@ func TestServiceHTTPCollectorStatusLogged(t *testing.T) {
 			}
 			if err := rt.Shutdown(context.Background()); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestServiceShutdownIgnoresSilentCollector(t *testing.T) {
+	for _, protocol := range []string{"http", "grpc"} {
+		t.Run(protocol, func(t *testing.T) {
+			// The kernel accepts connections to a listener that never calls Accept, so the collector stays silent.
+			collector, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := collector.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			cfg := otelx.ServiceConfig{
+				Enabled:         true,
+				TraceProtocol:   protocol,
+				Endpoint:        collector.Addr().String(),
+				MetricsEndpoint: collector.Addr().String(),
+				LocalPlaintext:  true,
+				SampleRatio:     1,
+				Environment:     "test",
+				ExportTimeout:   5 * time.Second,
+			}
+			rt, err := otelx.SetupService(t.Context(), cfg, exportResource())
+			if err != nil {
+				t.Fatal(err)
+			}
+			produceExport(t, rt)
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err = rt.Shutdown(ctx)
+			if elapsed := time.Since(started); elapsed > 2*time.Second {
+				t.Errorf("shutdown took %v, want about the 200ms given by the caller", elapsed)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("shutdown must report the exceeded deadline, got: %v", err)
 			}
 		})
 	}

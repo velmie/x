@@ -121,11 +121,15 @@ defer cancel()
 return errors.Join(runErr, runtime.Shutdown(shutdownCtx))
 ```
 
-`Shutdown` uses the caller's context, capped by `FlushTimeout`, for each preliminary flush. It then detaches
-cancellation for final provider shutdown and waits for owned exporter work. This cooperative join can outlast the
-context. Exporters and borrowed writers must eventually return. Stop and join telemetry producers and the scrape server
-before calling it. Close borrowed files and transports afterwards. Do not shut down the exposed providers separately.
-Concurrent and repeated calls wait for the same result.
+`Shutdown` exports the buffered telemetry and stops the pipelines. Its context bounds the whole call. When the context is
+done, `Shutdown` cancels the exports in progress and loses the telemetry that is not exported yet, so pass a context with
+a deadline and not the canceled context of the application. Traces and metrics stop concurrently and share the deadline.
+
+`Shutdown` always waits for the exporters to return, so nothing writes to a borrowed file after it. A custom exporter
+must honor the cancellation of its context, and a borrowed writer must not block, otherwise `Shutdown` outlasts the
+deadline. Stop and join telemetry producers and the scrape server before calling it. Close borrowed files and transports
+afterwards. Do not shut down the exposed providers separately. Concurrent and repeated calls wait for the first one and
+return its result.
 
 For example, a service can assemble the configuration from an explicit resource, a propagation policy, and native
 exporter factories:

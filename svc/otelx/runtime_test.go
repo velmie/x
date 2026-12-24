@@ -32,7 +32,6 @@ func TestRuntimeDisabledDoesNotAcquireOrMutateGlobals(t *testing.T) {
 				called.Store(true)
 				return nil, nil
 			},
-			FlushTimeout: -1,
 		},
 	)
 	if err != nil || called.Load() {

@@ -68,9 +68,7 @@ func TestSDKShutdownRetainsExporterFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			counter.Add(context.Background(), 1)
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			err = runtime.Shutdown(ctx)
+			err = runtime.Shutdown(context.Background())
 			if !errors.Is(err, errExportFailure) || !errors.Is(err, errShutdownFailure) {
 				t.Fatalf("shutdown must retain both exporter causes, got: %v", err)
 			}
@@ -186,9 +184,7 @@ func TestShutdownRetainsMetricExportAndCloseStagesForSameCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	counter.Add(context.Background(), 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err = r.Shutdown(ctx)
+	err = r.Shutdown(context.Background())
 	if !errors.Is(err, shared) || !strings.Contains(err.Error(), "export metrics during shutdown") ||
 		!strings.Contains(err.Error(), "shutdown metric exporter") {
 		t.Fatalf("lost an exporter failure stage: %v", err)
@@ -241,7 +237,7 @@ func TestShutdownRetainsMetricFailureWhenTraceUsesSameCause(t *testing.T) {
 	<-metricExporter.entered
 	cancel()
 	err = <-result
-	if !strings.Contains(err.Error(), "flush traces: export failed") ||
+	if !strings.Contains(err.Error(), "export traces during shutdown: export failed") ||
 		!strings.Contains(err.Error(), "export metrics during shutdown: export failed") {
 		t.Fatalf("lost a signal-specific failure stage: %v", err)
 	}
@@ -367,9 +363,7 @@ func TestShutdownRetainsUncomparableNestedExporterErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	counter.Add(context.Background(), 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err = r.Shutdown(ctx)
+	err = r.Shutdown(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "nested exporter failure") ||
 		!strings.Contains(err.Error(), "export metrics during shutdown") ||
 		!strings.Contains(err.Error(), "shutdown metric exporter") {
@@ -413,9 +407,7 @@ func TestShutdownRetainsCollectionAndCloseFailuresWithSameCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err = r.Shutdown(ctx)
+	err = r.Shutdown(context.Background())
 	if !errors.Is(err, shared) || !strings.Contains(err.Error(), "shutdown metrics") ||
 		!strings.Contains(err.Error(), "shutdown metric exporter") ||
 		strings.Contains(err.Error(), "export metrics during shutdown") {
