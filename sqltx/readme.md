@@ -79,8 +79,10 @@ caller's context ends:
   when `timeout` expires, even if the caller has a longer deadline. Pass this context to
   every query. The whole callback runs to its end, including calls outside the database.
 - If the caller's context has ended when the callback returns, the transaction is rolled
-  back and `WithTransaction` returns the caller's context error, whatever the callback
-  returned. A panic is still returned as a `*PanicError`.
+  back even if the callback succeeded. `WithTransaction` returns the caller's context error,
+  joined with the callback error if the callback failed for another reason. In the same way,
+  `ErrBegin` keeps a failure of Begin next to the context error. A panic is still returned
+  as a `*PanicError`.
 - If `timeout` has expired, the transaction is rolled back. The result is the callback
   error, or `context.DeadlineExceeded` if the callback returned nil.
 
@@ -117,7 +119,8 @@ A commit failure is not proof that the transaction rolled back and is not, by
 itself, permission to retry the operation. A driver may report a failure after
 the server has committed the transaction.
 
-An error returned by the callback is passed through unchanged. Nested calls
+An error returned by the callback is passed through unchanged, unless
+`WithDetachedTransactions` joins it with the caller's context error. Nested calls
 reuse the outer transaction without adding a Begin or Commit phase. If the
 callback itself returns an error containing a phase marker, that marker remains
 part of its error chain.

@@ -117,10 +117,13 @@ func (g *DefaultWrapper) runDetached(ctx context.Context, f func(ctx context.Con
 	stop := context.AfterFunc(beginCtx, end)
 	tx, err := g.db.BeginTx(lifetime, txOpts)
 	if !stop() { // ctx or the deadline ended the transaction
+		ctxErr := beginCtx.Err()
 		if err == nil {
 			g.rollback(tx, "begin")
+		} else if ctxErr == context.DeadlineExceeded && errors.Is(err, context.Canceled) {
+			err = nil // the driver saw only that end was called
 		}
-		err = beginCtx.Err()
+		err = withContextError(ctxErr, err)
 	}
 	if err != nil {
 		return &phaseError{phase: ErrBegin, cause: err}
@@ -131,13 +134,26 @@ func (g *DefaultWrapper) runDetached(ctx context.Context, f func(ctx context.Con
 	return g.finish(tx, func() error {
 		err := f(txCtx)
 		if ctx.Err() != nil { // the caller has left: roll back even if f succeeded
-			return ctx.Err()
+			return withContextError(ctx.Err(), err)
 		}
 		if err == nil {
 			return txCtx.Err()
 		}
 		return err
 	})
+}
+
+// withContextError adds err to ctxErr, the error of a context that has ended. An
+// err that already matches ctxErr is returned unchanged.
+func withContextError(ctxErr, err error) error {
+	switch {
+	case err == nil:
+		return ctxErr
+	case errors.Is(err, ctxErr):
+		return err
+	default:
+		return errors.Join(ctxErr, err)
+	}
 }
 
 // finish runs f, commits tx if f succeeds and rolls it back otherwise.

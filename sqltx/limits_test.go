@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,7 +111,15 @@ func TestWithMaxTransactions_ReturnsPlace(t *testing.T) {
 
 func TestWithDetachedTransactions_CallerLeavesDuringQuery(t *testing.T) {
 	failure := errors.New("query failed")
-	for name, answer := range map[string]error{"succeeded": nil, "failed": failure} {
+	canceled := fmt.Errorf("query: %w", context.Canceled)
+	for name, test := range map[string]struct {
+		answer error
+		want   error
+	}{
+		"succeeded": {answer: nil, want: context.Canceled},
+		"canceled":  {answer: canceled, want: canceled},
+		"failed":    {answer: failure, want: errors.Join(context.Canceled, failure)},
+	} {
 		t.Run(name, func(t *testing.T) {
 			started, answers := make(chan struct{}), make(chan error, 1)
 			server := &fakeServer{
@@ -136,8 +145,8 @@ func TestWithDetachedTransactions_CallerLeavesDuringQuery(t *testing.T) {
 			}()
 			<-started
 			leave()
-			answers <- answer
-			require.Equal(t, context.Canceled, <-result)
+			answers <- test.answer
+			require.Equal(t, test.want, <-result)
 			require.Zero(t, server.commits.Load())
 			require.EqualValues(t, 1, server.rollbacks.Load())
 			require.Zero(t, server.closes.Load(), "the connection must stay in the pool")
@@ -196,13 +205,34 @@ func TestWithDetachedTransactions_Timeout(t *testing.T) {
 }
 
 func TestWithDetachedTransactions_InterruptsBegin(t *testing.T) {
+	failure := errors.New("begin failed")
+	interrupted := func(ctx context.Context) error { return ctx.Err() }
+	dialing := func(ctx context.Context) error { return fmt.Errorf("dial: %w", ctx.Err()) }
+	failed := func(context.Context) error { return failure }
 	for name, test := range map[string]struct {
 		timeout time.Duration
 		leave   bool
-		want    error
+		answer  func(context.Context) error
+		want    error // the cause inside ErrBegin
 	}{
-		"caller leaves": {timeout: longTimeout, leave: true, want: context.Canceled},
-		"timeout":       {timeout: shortTimeout, want: context.DeadlineExceeded},
+		"caller leaves": {
+			timeout: longTimeout, leave: true, answer: interrupted, want: context.Canceled,
+		},
+		"caller leaves while dialing": {
+			timeout: longTimeout, leave: true, answer: dialing, want: fmt.Errorf("dial: %w", context.Canceled),
+		},
+		"caller leaves and begin fails": {
+			timeout: longTimeout, leave: true, answer: failed, want: errors.Join(context.Canceled, failure),
+		},
+		"timeout": {
+			timeout: shortTimeout, answer: interrupted, want: context.DeadlineExceeded,
+		},
+		"timeout while dialing": {
+			timeout: shortTimeout, answer: dialing, want: context.DeadlineExceeded,
+		},
+		"timeout and begin fails": {
+			timeout: shortTimeout, answer: failed, want: errors.Join(context.DeadlineExceeded, failure),
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, leave := context.WithCancel(context.Background())
@@ -213,16 +243,13 @@ func TestWithDetachedTransactions_InterruptsBegin(t *testing.T) {
 						leave()
 					}
 					<-ctx.Done()
-					return ctx.Err()
+					return test.answer(ctx)
 				},
 			}
 			wrapper, db := newFakeWrapper(t, server, sqltx.WithDetachedTransactions(test.timeout))
-			err := wrapper.WithTransaction(ctx, func(context.Context) error {
-				t.Error("callback ran without a transaction")
-				return nil
-			})
+			err := wrapper.WithTransaction(ctx, unexpectedCallback(t))
 			require.ErrorIs(t, err, sqltx.ErrBegin)
-			require.ErrorIs(t, err, test.want)
+			require.Equal(t, test.want, errors.Unwrap(err))
 			require.Zero(t, db.Stats().InUse)
 		})
 	}

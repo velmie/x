@@ -51,7 +51,8 @@ func WithMaxTransactions(limit int) WrapperOption {
 // interrupted when the context of its caller ends. The whole callback runs on
 // with a context that ends only when timeout expires. After it returns, the
 // transaction of a caller that has left is rolled back, even if the callback
-// succeeded, and WithTransaction returns the caller's context error.
+// succeeded, and WithTransaction returns the caller's context error, joined with
+// the error of the callback if it failed for another reason.
 //
 // timeout limits Begin and the callback together. It does not include the wait
 // for a place under WithMaxTransactions. The callback must pass its context to
