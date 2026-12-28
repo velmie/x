@@ -5,6 +5,8 @@ package examples_test
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"io/fs"
 	"strings"
 	"sync"
 	"testing"
@@ -38,38 +40,46 @@ func TestMigrationLocker(t *testing.T) {
 	t.Run("concurrent Goose runs migrate an empty database once", func(t *testing.T) {
 		server.createDatabase(ctx, t, "goose_runs")
 		files := fstest.MapFS{
-			// Runs that lose the race to create the Goose version table try again after one second.
-			// The pause keeps the first run busy until then.
 			"1_books.sql": {
-				Data: []byte("-- +goose Up\nDO SLEEP(2);\nCREATE TABLE books (id INT PRIMARY KEY);\n"),
+				Data: []byte("-- +goose Up\nCREATE TABLE books (id INT PRIMARY KEY);\n"),
 			},
 			"2_orders.sql": {
 				Data: []byte("-- +goose Up\nCREATE TABLE orders (id INT PRIMARY KEY);\n"),
 			},
 		}
+		// Another session holds the lock until every run waits for it.
+		holder := server.connect(ctx, t, "goose_runs")
+		require.NoError(t, locker.SessionLock(ctx, holder))
 		const runs = 3
 		var (
 			group   sync.WaitGroup
 			applied [runs]int
 			errs    [runs]error
+			// Each run takes the lock twice: in GetDBVersion and in Up.
+			attempts = make(chan struct{}, 2*runs)
 		)
 		for run := range runs {
 			db := server.open(t, "goose_runs")
 			// The lock and the SQL migrations share one connection.
 			db.SetMaxOpenConns(1)
-			provider, err := goose.NewProvider(
-				goose.DialectMySQL,
-				db,
-				files,
-				goose.WithDisableGlobalRegistry(true),
-				goose.WithSessionLocker(locker),
-			)
-			require.NoError(t, err)
 			group.Go(func() {
-				results, err := provider.Up(ctx)
-				applied[run], errs[run] = len(results), err
+				applied[run], errs[run] = migrate(ctx, db, files, observedLocker{attempts: attempts})
 			})
 		}
+		for range runs {
+			select {
+			case <-attempts:
+			case <-ctx.Done():
+				require.FailNow(t, "a run did not try to take the lock")
+			}
+		}
+		var tables int
+		err := holder.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()").
+			Scan(&tables)
+		require.NoError(t, err)
+		require.Zero(t, tables, "a run changed the database without the lock")
+
+		require.NoError(t, locker.SessionUnlock(ctx, holder))
 		group.Wait()
 		for _, err := range errs {
 			require.NoError(t, err)
@@ -77,8 +87,7 @@ func TestMigrationLocker(t *testing.T) {
 		// One run applies every migration, the others find nothing to do.
 		require.ElementsMatch(t, []int{len(files), 0, 0}, applied[:])
 		var rows, versions int
-		err := server.open(t, "goose_runs").
-			QueryRowContext(ctx, "SELECT COUNT(*), COUNT(DISTINCT version_id) FROM goose_db_version").
+		err = holder.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(DISTINCT version_id) FROM goose_db_version").
 			Scan(&rows, &versions)
 		require.NoError(t, err)
 		require.Equal(t, versions, rows)
@@ -137,6 +146,40 @@ func TestMigrationLocker(t *testing.T) {
 	})
 }
 
+// migrate applies pending migrations and returns their number.
+func migrate(ctx context.Context, db *sql.DB, files fs.FS, locker lock.SessionLocker) (int, error) {
+	provider, err := goose.NewProvider(
+		goose.DialectMySQL,
+		db,
+		files,
+		goose.WithDisableGlobalRegistry(true),
+		goose.WithSessionLocker(locker),
+	)
+	if err != nil {
+		return 0, err
+	}
+	// GetDBVersion creates the Goose version table under the lock. Up alone would create it before taking the lock.
+	if _, err := provider.GetDBVersion(ctx); err != nil {
+		return 0, err
+	}
+	results, err := provider.Up(ctx)
+
+	return len(results), err
+}
+
+// observedLocker reports every attempt to take the lock.
+type observedLocker struct {
+	mysql.MigrationLocker
+
+	attempts chan<- struct{}
+}
+
+func (l observedLocker) SessionLock(ctx context.Context, conn *sql.Conn) error {
+	l.attempts <- struct{}{}
+
+	return l.MigrationLocker.SessionLock(ctx, conn)
+}
+
 // requireBusy checks that the wait for a held lock ends together with its context.
 func requireBusy(ctx context.Context, t *testing.T, conn *sql.Conn) {
 	t.Helper()
@@ -191,6 +234,12 @@ func (s *mysqlServer) connect(ctx context.Context, t *testing.T, database string
 	t.Helper()
 	conn, err := s.open(t, database).Conn(ctx)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		// A connection that the server closed is already released.
+		if err := conn.Close(); !errors.Is(err, sql.ErrConnDone) {
+			require.NoError(t, err)
+		}
+	})
 
 	return conn
 }
