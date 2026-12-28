@@ -71,7 +71,7 @@ func indirectType(typ reflect.Type) reflect.Type {
 // jsonField finds a field by its JSON name, or by the only name that differs in case.
 // It skips the ",string" option, with which the Go type is not the JSON type.
 func jsonField(typ reflect.Type, name string) (found reflect.StructField, ok bool) {
-	for _, field := range reflect.VisibleFields(typ) {
+	for _, field := range jsonFields(typ) {
 		declared := FieldNames("json")(field)
 		if !field.IsExported() || !strings.EqualFold(declared, name) || strings.Contains(field.Tag.Get("json"), ",string") {
 			continue
@@ -82,6 +82,27 @@ func jsonField(typ reflect.Type, name string) (found reflect.StructField, ok boo
 		found, ok = field, found.Name == ""
 	}
 	return found, ok
+}
+
+// jsonFields lists the fields of a struct, then the fields of its embedded structs level by level.
+// reflect.VisibleFields hides a field that has the name of its embedded struct.
+func jsonFields(typ reflect.Type) (fields []reflect.StructField) {
+	seen := map[reflect.Type]bool{}
+	for owners := []reflect.Type{typ}; len(owners) > 0; owners = owners[1:] {
+		if seen[owners[0]] {
+			continue
+		}
+		seen[owners[0]] = true
+		for i := range owners[0].NumField() {
+			field := owners[0].Field(i)
+			if FieldNames("json")(field) == "" {
+				owners = append(owners, indirectType(field.Type))
+				continue
+			}
+			fields = append(fields, field)
+		}
+	}
+	return fields
 }
 
 // jsonType names the JSON type of a Go type, with the scalar names of DecodeQuery.

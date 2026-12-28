@@ -55,6 +55,11 @@ func (c *typeCode) UnmarshalText(text []byte) error {
 	return nil
 }
 
+// TypeNotes has a field with its own name.
+type TypeNotes struct {
+	TypeNotes []string `json:"notes"`
+}
+
 type typeRequest struct {
 	Quantity  int64               `json:"quantity"`
 	Price     float64             `json:"price"`
@@ -79,6 +84,7 @@ type typeRequest struct {
 	Label     fmt.Stringer        `json:"label"`
 	Untagged  int
 	typeAudit
+	TypeNotes
 }
 
 // Go 1.27 reports the whole path of a type error, including element numbers.
@@ -118,6 +124,7 @@ func TestTypeViolation(t *testing.T) {
 		{name: "path in another case", body: `{"LINES":[{"Quantity":""}]}`, field: "lines[0].quantity", param: "integer", nested: true},
 		{name: "nested struct", body: `{"audit":{"source":false}}`, field: "audit.source", param: "string", nested: true},
 		{name: "embedded struct", body: `{"source":[]}`, field: "source", param: "string", nested: true},
+		{name: "embedded struct with a field of its name", body: `{"notes":5}`, field: "notes", param: "array", nested: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var input typeRequest
