@@ -28,6 +28,9 @@ var errMigrationLockLost = errors.New("the connection no longer holds the lock")
 //
 //	goose.WithSessionLocker(mysql.MigrationLocker{})
 //
+// Call GetDBVersion of the provider before Up, UpTo or UpByOne: it creates the Goose version table
+// under the lock, while these calls alone would create it before taking the lock.
+//
 // The lock is a MySQL GET_LOCK named after the current database of the connection. It needs no table
 // or second connection, and MySQL frees it when the connection closes. The lock works within one
 // server: run all migrations of a database on the same primary.

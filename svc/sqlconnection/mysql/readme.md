@@ -152,7 +152,19 @@ provider, err := goose.NewProvider(
     files,
     goose.WithSessionLocker(mysql.MigrationLocker{}),
 )
+if err != nil {
+    return err
+}
+if _, err := provider.GetDBVersion(ctx); err != nil {
+    return err
+}
+if _, err := provider.Up(ctx); err != nil {
+    return err
+}
 ```
+
+Call `GetDBVersion` before `Up`, `UpTo` or `UpByOne`: it creates the Goose version table under the lock, while these
+calls alone would create it before taking the lock.
 
 - The lock is a MySQL `GET_LOCK` on the connection that runs the SQL migrations. It needs no table and no second
   connection, and MySQL frees it when the connection closes.
