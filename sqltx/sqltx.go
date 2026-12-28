@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"runtime"
+	"time"
 )
 
 // Wrapper defines a way to work with transaction
@@ -35,13 +36,19 @@ type Logger interface {
 
 // DefaultWrapper implements Wrapper with Connection
 type DefaultWrapper struct {
-	db     *sql.DB
-	logger Logger
+	db              *sql.DB
+	logger          Logger
+	places          chan struct{} // nil without WithMaxTransactions
+	detachedTimeout time.Duration // zero without WithDetachedTransactions
 }
 
 // NewDefaultWrapper is DefaultWrapper constructor
-func NewDefaultWrapper(db *sql.DB, logger Logger) *DefaultWrapper {
-	return &DefaultWrapper{db: db, logger: logger}
+func NewDefaultWrapper(db *sql.DB, logger Logger, opts ...WrapperOption) *DefaultWrapper {
+	g := &DefaultWrapper{db: db, logger: logger}
+	for _, opt := range opts {
+		opt(g)
+	}
+	return g
 }
 
 // WithTransaction runs f in a transaction or reuses the transaction in ctx.
@@ -51,12 +58,23 @@ func NewDefaultWrapper(db *sql.DB, logger Logger) *DefaultWrapper {
 // A panic in f is recovered after attempting rollback and returned as a *PanicError, which
 // unwraps to the panic value when it is an error. Classifiers must check for
 // *PanicError before inspecting wrapped error classifications.
-func (g *DefaultWrapper) WithTransaction(ctx context.Context, f func(ctx context.Context) error, opts ...Option) (err error) {
+// WithMaxTransactions and WithDetachedTransactions change when it waits and how
+// it treats a canceled ctx.
+func (g *DefaultWrapper) WithTransaction(ctx context.Context, f func(ctx context.Context) error, opts ...Option) error {
 	_, alreadyInTx := ctx.Value(txKey{}).(Connection)
 	// if transaction already started then just pass existing context (nested transaction)
 	// it ignores options
 	if alreadyInTx {
 		return f(ctx)
+	}
+
+	if g.places != nil {
+		select {
+		case g.places <- struct{}{}:
+			defer func() { <-g.places }()
+		case <-ctx.Done():
+			return &phaseError{phase: ErrBegin, cause: ctx.Err()}
+		}
 	}
 
 	var txOpts *sql.TxOptions
@@ -66,20 +84,67 @@ func (g *DefaultWrapper) WithTransaction(ctx context.Context, f func(ctx context
 	for _, opt := range opts {
 		opt(txOpts)
 	}
+	if g.detachedTimeout > 0 {
+		return g.runDetached(ctx, f, txOpts)
+	}
 	tx, err := g.db.BeginTx(ctx, txOpts)
 	if err != nil {
 		return &phaseError{phase: ErrBegin, cause: err}
 	}
-	c := context.WithValue(ctx, txKey{}, tx)
+	if ctx.Err() != nil {
+		// if context is canceled then transaction is already rolled back
+		return ctx.Err()
+	}
+	return g.finish(tx, func() error {
+		return f(context.WithValue(ctx, txKey{}, tx))
+	})
+}
 
+// runDetached runs f in a transaction that ends only when finish ends it. If
+// the context given to BeginTx ended first, database/sql would roll back in the
+// background, and WithTransaction would return before the connection is free.
+func (g *DefaultWrapper) runDetached(ctx context.Context, f func(ctx context.Context) error, txOpts *sql.TxOptions) error {
+	if ctx.Err() != nil {
+		return &phaseError{phase: ErrBegin, cause: ctx.Err()}
+	}
+	deadline := time.Now().Add(g.detachedTimeout)
+	lifetime, end := context.WithCancel(context.WithoutCancel(ctx))
+	defer end()
+
+	// Until the transaction begins, ctx and the deadline interrupt it as usual.
+	beginCtx, cancelBegin := context.WithDeadline(ctx, deadline)
+	defer cancelBegin()
+	stop := context.AfterFunc(beginCtx, end)
+	tx, err := g.db.BeginTx(lifetime, txOpts)
+	if !stop() { // ctx or the deadline ended the transaction
+		if err == nil {
+			g.rollback(tx, "begin")
+		}
+		err = beginCtx.Err()
+	}
+	if err != nil {
+		return &phaseError{phase: ErrBegin, cause: err}
+	}
+
+	txCtx, cancel := context.WithDeadline(context.WithValue(lifetime, txKey{}, tx), deadline)
+	defer cancel()
+	return g.finish(tx, func() error {
+		err := f(txCtx)
+		if ctx.Err() != nil { // the caller has left: roll back even if f succeeded
+			return ctx.Err()
+		}
+		if err == nil {
+			return txCtx.Err()
+		}
+		return err
+	})
+}
+
+// finish runs f, commits tx if f succeeds and rolls it back otherwise.
+func (g *DefaultWrapper) finish(tx *sql.Tx, f func() error) (err error) {
 	defer func() {
 		if perr := recover(); perr != nil {
-			rbErr := tx.Rollback()
-			if rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-				g.logger.Warn("sqltx: transaction rollback failed", "operation", "transaction", "stage", "rollback",
-					"reason", "rollback_failed", "outcome", "failed", "trigger", "panic", "error", rbErr)
-			}
-
+			g.rollback(tx, "panic")
 			err = &PanicError{
 				Value: perr,
 				Stack: stackTrace(),
@@ -87,27 +152,25 @@ func (g *DefaultWrapper) WithTransaction(ctx context.Context, f func(ctx context
 		}
 	}()
 
-	select {
-	default:
-	case <-ctx.Done():
-		// if context is canceled then transaction is already rolled back
-		return ctx.Err()
-	}
-	err = f(c)
-	if err != nil {
-		rbErr := tx.Rollback()
-		if rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
-			g.logger.Warn("sqltx: transaction rollback failed", "operation", "transaction", "stage", "rollback",
-				"reason", "rollback_failed", "outcome", "failed", "trigger", "callback", "error", rbErr)
-		}
+	if err = f(); err != nil {
+		g.rollback(tx, "callback")
 		return err
 	}
-
-	cErr := tx.Commit()
-	if cErr != nil {
-		return &phaseError{phase: ErrCommit, cause: cErr}
+	if err = tx.Commit(); err != nil {
+		return &phaseError{phase: ErrCommit, cause: err}
 	}
-	return err
+	return nil
+}
+
+func (g *DefaultWrapper) rollback(tx *sql.Tx, trigger string) {
+	err := tx.Rollback()
+	// Rollback takes no context. A context error means that the driver closed the
+	// connection when the context of the transaction ended.
+	ended := errors.Is(err, sql.ErrTxDone) || err == context.Canceled || err == context.DeadlineExceeded
+	if err != nil && !ended {
+		g.logger.Warn("sqltx: transaction rollback failed", "operation", "transaction", "stage", "rollback",
+			"reason", "rollback_failed", "outcome", "failed", "trigger", trigger, "error", err)
+	}
 }
 
 func (g *DefaultWrapper) Connection(ctx context.Context) Connection {

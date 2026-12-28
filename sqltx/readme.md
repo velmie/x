@@ -9,6 +9,7 @@ It offers a way to wrap and share transactions within a context, as well as retr
 - Supports nested transactions
 - Panic recovery within transactions
 - Returned transaction errors and structured rollback diagnostics
+- Optional limits on the number and duration of transactions
 
 
 ## Usage
@@ -50,6 +51,47 @@ This function will:
 * Commit the transaction if no error returned.
 * Rollback the transaction if the callback returns an error.
 
+### Limiting transactions
+
+Options of `NewDefaultWrapper` apply to all transactions of the wrapper. Create one
+wrapper for the pool and share it:
+
+```go
+wrapper := sqltx.NewDefaultWrapper(db, logger,
+	sqltx.WithMaxTransactions(15),
+	sqltx.WithDetachedTransactions(10*time.Second),
+)
+```
+
+`WithMaxTransactions(limit)` runs at most `limit` transactions at once. Other calls
+wait until a transaction finishes or their context ends, and then return an error that
+matches `ErrBegin` and the context error. A nested call reuses the outer transaction
+and does not wait. Pass it the context of the callback: with another context it waits
+for a place of its own, possibly forever. Together with `WithDetachedTransactions`, a
+limit below the pool size leaves connections to queries outside transactions. Without that
+option, a canceled transaction can return its place slightly before its connection.
+
+`WithDetachedTransactions(timeout)` lets a transaction that has begun run on when the
+caller's context ends:
+
+- Until the transaction begins, the end of the caller's context interrupts the call as usual.
+- After that, the callback gets a context that keeps the caller's values and ends only
+  when `timeout` expires, even if the caller has a longer deadline. Pass this context to
+  every query. The whole callback runs to its end, including calls outside the database.
+- If the caller's context has ended when the callback returns, the transaction is rolled
+  back and `WithTransaction` returns the caller's context error, whatever the callback
+  returned. A panic is still returned as a `*PanicError`.
+- If `timeout` has expired, the transaction is rolled back. The result is the callback
+  error, or `context.DeadlineExceeded` if the callback returned nil.
+
+`timeout` covers Begin and the callback, but not the wait for a place and not Commit or
+Rollback. `database/sql` gives these two no context, so only the driver limits how long
+they wait for the database. Set its network timeout, for example `readTimeout` in
+`go-sql-driver/mysql`. It must be longer than the slowest statement. With this option
+`WithTransaction` returns, and frees its place, only after Commit or Rollback has finished.
+
+Both options panic if their argument is not positive.
+
 ### Distinguishing transaction failures
 
 Use `errors.Is(err, sqltx.ErrBegin)` to identify a failure to begin a transaction,
@@ -85,15 +127,15 @@ Begin errors are now wrapped. Consumers that compared `err == cause` must use
 unchanged.
 
 Cancellation is classified by the operation that observes it. A canceled
-`BeginTx` matches `ErrBegin`. Cancellation after Begin but before the callback
+`BeginTx` matches `ErrBegin`. By default, cancellation after Begin but before the callback
 returns `ctx.Err()` directly. A callback error stays unchanged. An error from
 Commit matches `ErrCommit`, including a context error or `sql.ErrTxDone` caused
 by cancellation racing with `database/sql` rollback.
 
 Rollback failures are logged once with `operation=transaction`, `stage=rollback`,
-the callback or panic trigger, and the original error object in `error`.
-`sql.ErrTxDone` means the transaction already ended and is not logged as a new
-rollback failure. The callback error is still returned unchanged. A recovered
+the callback, panic or begin trigger, and the original error object in `error`.
+`sql.ErrTxDone`, `context.Canceled` and `context.DeadlineExceeded` mean the transaction
+already ended and are not logged as a new rollback failure. The callback error is still returned unchanged. A recovered
 panic whose value implements `error` preserves that cause for `errors.Is/As`.
 The supplied logger must redact sensitive application data before output while
 retaining useful failure details. Begin and Commit failures are returned for the
@@ -117,6 +159,7 @@ panic error.
 
 ### Change notes
 
+- `NewDefaultWrapper` accepts options. Existing calls keep their behavior.
 - Recovered panics now return `*sqltx.PanicError` while preserving the error text
   and wrapped cause.
 - The rollback warning message is now `sqltx: transaction rollback failed`.
