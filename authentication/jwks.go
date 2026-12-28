@@ -350,6 +350,11 @@ func (k *KeySourceJWKS) fetchPublicKey(ctx context.Context, kid, algorithm strin
 			if failure, loaded := k.lastRefresh(); !loaded {
 				return nil, fmt.Errorf("key set unavailable: %w", failure)
 			}
+			// The first set may have loaded after the lookup.
+			key, found, err = k.cachedKey(kid, algorithm)
+			if err != nil || found {
+				return key, err
+			}
 		}
 		return nil, ErrKeyNotFound
 	}
@@ -359,8 +364,14 @@ func (k *KeySourceJWKS) fetchPublicKey(ctx context.Context, kid, algorithm strin
 			return nil, errors.Join(lifecycleErr, err)
 		}
 		if errors.Is(err, ErrJWKSRateLimited) {
+			// Read the outcome before the keys: a refresh may complete in between.
+			failure, _ := k.lastRefresh()
+			key, found, keyErr := k.cachedKey(kid, algorithm)
+			if keyErr != nil || found {
+				return key, keyErr
+			}
 			// Only a successful refresh can tell that the key is absent.
-			if failure, _ := k.lastRefresh(); failure != nil {
+			if failure != nil {
 				return nil, fmt.Errorf("key set unavailable: %w", errors.Join(failure, err))
 			}
 			return nil, &classifiedError{category: ErrKeyNotFound, cause: err}

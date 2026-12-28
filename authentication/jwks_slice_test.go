@@ -337,6 +337,91 @@ func TestJWKSRateLimitReportsLastRefreshOutcome(t *testing.T) {
 	}
 }
 
+func TestJWKSRateLimitUsesCompletedRefresh(t *testing.T) {
+	dependency := errors.New("connection failed")
+	for _, tc := range []struct {
+		name string
+		body string // empty when the refresh fails
+		want []error
+		not  []error
+	}{
+		{
+			name: "key loaded",
+			body: strings.ReplaceAll(concurrencyJWKS, "known", "rotated"),
+		},
+		{
+			name: "key absent",
+			body: concurrencyJWKS,
+			want: []error{ErrKeyNotFound, ErrJWKSRateLimited},
+			not:  []error{dependency},
+		},
+		{
+			name: "refresh failed",
+			want: []error{dependency, ErrJWKSRateLimited},
+			not:  []error{ErrKeyNotFound},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var source *KeySourceJWKS
+			var err error
+			opts := &JWKSOptions{
+				Client: concurrencyClient(
+					func(*http.Request) (*http.Response, error) {
+						switch call := calls.Add(1); {
+						case call == 1:
+							return concurrencyResponse(), nil
+						case call == 2 || tc.body == "":
+							return nil, dependency
+						default:
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+						}
+					},
+				),
+				RefreshInterval:        time.Hour,
+				RequestOnUnknownKID:    true,
+				ReserveRefreshCapacity: true,
+				DiagnosticFunc: func(diagnostic *JWKSError) {
+					if errors.Is(diagnostic, ErrJWKSRateLimited) {
+						// Use the reserved slot before the limited lookup returns.
+						_ = source.requestKeys(context.Background())
+					}
+				},
+			}
+			opts.SetRefreshRateLimit(3, time.Hour)
+			source, err = NewManagedKeySourceJWKS("https://example.test/keys", opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = source.Shutdown(context.Background()) }()
+			if err := source.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := source.FetchPublicKey(context.Background(), "rotated"); !errors.Is(err, dependency) {
+				t.Fatalf("failed refresh: %v", err)
+			}
+
+			key, err := source.FetchPublicKey(context.Background(), "rotated")
+			if got := calls.Load(); got != 3 {
+				t.Fatalf("requests = %d, want 3", got)
+			}
+			if len(tc.want) == 0 && (key == nil || err != nil) {
+				t.Fatalf("loaded key: key=%v err=%v", key, err)
+			}
+			for _, want := range tc.want {
+				if key != nil || !errors.Is(err, want) {
+					t.Errorf("key=%v err=%v, want %v", key, err, want)
+				}
+			}
+			for _, not := range tc.not {
+				if errors.Is(err, not) {
+					t.Errorf("err=%v, must not match %v", err, not)
+				}
+			}
+		})
+	}
+}
+
 func TestJWKSCanceledRefreshKeepsLastOutcome(t *testing.T) {
 	dependency := errors.New("connection failed")
 	for _, failed := range []bool{false, true} {
