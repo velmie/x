@@ -29,7 +29,7 @@ type KeySourceJWKS struct {
 	refreshInterval        time.Duration
 	requestOnUnknownKID    bool
 	allowInitialFailure    bool
-	initialFailure         error
+	refreshFailure         error // nil after a successful refresh
 	url                    string
 	snapshot               *jwksSnapshot
 	verificationPolicy     *JWKSVerificationPolicy
@@ -204,7 +204,7 @@ func (k *KeySourceJWKS) Start(ctx context.Context) error {
 			return err
 		}
 		k.mu.Lock()
-		k.initialFailure = err
+		k.refreshFailure = err
 		k.mu.Unlock()
 	}
 	k.started = true
@@ -323,16 +323,12 @@ func (k *KeySourceJWKS) Check(ctx context.Context) error {
 	return nil
 }
 
-func (k *KeySourceJWKS) unavailableWithoutSnapshot(cause error) error {
+// lastRefresh returns the failure of the last completed refresh, if any, and
+// whether a snapshot has ever been loaded.
+func (k *KeySourceJWKS) lastRefresh() (failure error, loaded bool) {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	if !k.lastSuccess.IsZero() {
-		return nil
-	}
-	if k.initialFailure == nil {
-		return fmt.Errorf("key set unavailable: %w", errors.Join(ErrKeySetExpired, cause))
-	}
-	return fmt.Errorf("key set unavailable: %w", errors.Join(k.initialFailure, cause))
+	return k.refreshFailure, !k.lastSuccess.IsZero()
 }
 
 func (k *KeySourceJWKS) fetchPublicKey(ctx context.Context, kid, algorithm string) (crypto.PublicKey, error) {
@@ -351,8 +347,8 @@ func (k *KeySourceJWKS) fetchPublicKey(ctx context.Context, kid, algorithm strin
 
 	if !k.requestOnUnknownKID {
 		if k.managed && k.allowInitialFailure {
-			if err := k.unavailableWithoutSnapshot(nil); err != nil {
-				return nil, err
+			if failure, loaded := k.lastRefresh(); !loaded {
+				return nil, fmt.Errorf("key set unavailable: %w", failure)
 			}
 		}
 		return nil, ErrKeyNotFound
@@ -363,10 +359,9 @@ func (k *KeySourceJWKS) fetchPublicKey(ctx context.Context, kid, algorithm strin
 			return nil, errors.Join(lifecycleErr, err)
 		}
 		if errors.Is(err, ErrJWKSRateLimited) {
-			if k.managed && k.allowInitialFailure {
-				if unavailable := k.unavailableWithoutSnapshot(err); unavailable != nil {
-					return nil, unavailable
-				}
+			// Only a successful refresh can tell that the key is absent.
+			if failure, _ := k.lastRefresh(); failure != nil {
+				return nil, fmt.Errorf("key set unavailable: %w", errors.Join(failure, err))
 			}
 			return nil, &classifiedError{category: ErrKeyNotFound, cause: err}
 		}
@@ -605,7 +600,11 @@ func (k *KeySourceJWKS) refreshKeys(ctx context.Context, flight *keyRefresh) {
 		k.mu.Lock()
 		k.snapshot = keys
 		k.lastSuccess = k.now()
-		k.initialFailure = nil
+		k.refreshFailure = nil
+		k.mu.Unlock()
+	} else if ctx.Err() == nil {
+		k.mu.Lock()
+		k.refreshFailure = err
 		k.mu.Unlock()
 	}
 	flight.err = err

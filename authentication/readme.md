@@ -399,10 +399,10 @@ Returned configuration errors retain URL parsing causes. Refresh errors preserve
 network, context, decoding, and body-close causes for `errors.Is` and `errors.As`.
 A primary failure takes precedence over a secondary close failure, with both
 causes available through the same diagnostic. A close failure after valid keys
-were loaded remains a warning and does not prevent publication. After a snapshot exists, rate-limit lookup failures match both
+were loaded remains a warning and does not prevent publication. After a successful refresh, rate-limit lookup failures match both
 `ErrJWKSRateLimited` and the historical `ErrKeyNotFound`, and `errors.Unwrap`
-still returns `ErrKeyNotFound`. Before the first snapshot in the opt-in startup
-mode, a rate-limited lookup is unavailable and does not match `ErrKeyNotFound`.
+still returns `ErrKeyNotFound`. If the last completed
+refresh failed, they match `ErrJWKSRateLimited` and that failure, but not `ErrKeyNotFound`.
 
 Each shared refresh failure produces one event. Cancellation alone is silent,
 but an accompanying close failure is reported. No callback is emitted for an
@@ -443,7 +443,7 @@ age, and HTTP timeout together for the application's rotation requirements.
 Managed construction requires a positive configured rate limit when reservation
 is enabled. Legacy sources without a rate limit remain unlimited.
 
-After a successful snapshot, a rate-limited miss matches `ErrKeyNotFound` through
+After a successful refresh, a rate-limited miss matches `ErrKeyNotFound` through
 `errors.Is`, but is a wrapped failure rather than confirmed absence. A fallback policy that requires confirmed
 absence should accept only the direct `ErrKeyNotFound` result and must propagate
 expiration, cancellation, lifecycle, and dependency failures.
