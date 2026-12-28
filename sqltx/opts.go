@@ -36,7 +36,10 @@ type WrapperOption func(g *DefaultWrapper)
 //
 // Together with WithDetachedTransactions, a limit below the size of the pool
 // leaves connections to queries that run outside transactions. Without that option, a
-// canceled transaction can return its place slightly before its connection.
+// canceled transaction can return its place slightly before its connection. With
+// it, this can still happen when the context ends just as the transaction begins,
+// so leave some connections spare.
+//
 // WithMaxTransactions panics if limit is not positive.
 func WithMaxTransactions(limit int) WrapperOption {
 	if limit <= 0 {

@@ -69,7 +69,9 @@ matches `ErrBegin` and the context error. A nested call reuses the outer transac
 and does not wait. Pass it the context of the callback: with another context it waits
 for a place of its own, possibly forever. Together with `WithDetachedTransactions`, a
 limit below the pool size leaves connections to queries outside transactions. Without that
-option, a canceled transaction can return its place slightly before its connection.
+option, a canceled transaction can return its place slightly before its connection. With it,
+this can still happen when the context ends just as the transaction begins: the limit is then
+exceeded until that transaction is rolled back. Leave some connections spare.
 
 `WithDetachedTransactions(timeout)` lets a transaction that has begun run on when the
 caller's context ends:
@@ -89,8 +91,9 @@ caller's context ends:
 `timeout` covers Begin and the callback, but not the wait for a place and not Commit or
 Rollback. `database/sql` gives these two no context, so only the driver limits how long
 they wait for the database. Set its network timeout, for example `readTimeout` in
-`go-sql-driver/mysql`. It must be longer than the slowest statement. With this option
-`WithTransaction` returns, and frees its place, only after Commit or Rollback has finished.
+`go-sql-driver/mysql`. It must be longer than the slowest statement. Once the callback
+has started, `WithTransaction` returns, and frees its place, only after Commit or Rollback
+has finished.
 
 Both options panic if their argument is not positive.
 
@@ -162,7 +165,8 @@ panic error.
 
 ### Change notes
 
-- `NewDefaultWrapper` accepts options. Existing calls keep their behavior.
+- `NewDefaultWrapper` accepts options. Existing calls keep their behavior. Only code that
+  uses the function as a value of its previous type needs a change.
 - Recovered panics now return `*sqltx.PanicError` while preserving the error text
   and wrapped cause.
 - The rollback warning message is now `sqltx: transaction rollback failed`.
