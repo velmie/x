@@ -115,10 +115,13 @@ func TestWithDetachedTransactions_CallerLeavesDuringQuery(t *testing.T) {
 	for name, test := range map[string]struct {
 		answer error
 		want   error
+		logged []string
 	}{
 		"succeeded": {answer: nil, want: context.Canceled},
 		"canceled":  {answer: canceled, want: canceled},
-		"failed":    {answer: failure, want: errors.Join(context.Canceled, failure)},
+		"failed": {
+			answer: failure, want: context.Canceled, logged: []string{"sqltx: callback failed after its caller left"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			started, answers := make(chan struct{}), make(chan error, 1)
@@ -134,7 +137,10 @@ func TestWithDetachedTransactions_CallerLeavesDuringQuery(t *testing.T) {
 					}
 				},
 			}
-			wrapper, db := newFakeWrapper(t, server, sqltx.WithDetachedTransactions(longTimeout))
+			logger := &rollbackLogger{}
+			db := sql.OpenDB(server)
+			defer func() { require.NoError(t, db.Close()) }()
+			wrapper := sqltx.NewDefaultWrapper(db, logger, sqltx.WithDetachedTransactions(longTimeout))
 			ctx, leave := context.WithCancel(context.Background())
 			defer leave()
 			result := make(chan error, 1)
@@ -147,6 +153,10 @@ func TestWithDetachedTransactions_CallerLeavesDuringQuery(t *testing.T) {
 			leave()
 			answers <- test.answer
 			require.Equal(t, test.want, <-result)
+			require.Equal(t, test.logged, logger.messages)
+			if test.logged != nil {
+				require.Same(t, failure, logger.records[0]["error"])
+			}
 			require.Zero(t, server.commits.Load())
 			require.EqualValues(t, 1, server.rollbacks.Load())
 			require.Zero(t, server.closes.Load(), "the connection must stay in the pool")

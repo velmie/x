@@ -118,12 +118,16 @@ func (g *DefaultWrapper) runDetached(ctx context.Context, f func(ctx context.Con
 	tx, err := g.db.BeginTx(lifetime, txOpts)
 	if !stop() { // ctx or the deadline ended the transaction
 		ctxErr := beginCtx.Err()
-		if err == nil {
+		switch {
+		case err == nil:
 			g.rollback(tx, "begin")
-		} else if ctxErr == context.DeadlineExceeded && errors.Is(err, context.Canceled) {
-			err = nil // the driver saw only that end was called
+			err = ctxErr
+		case errors.Is(err, ctxErr):
+		case errors.Is(err, context.Canceled): // the deadline has expired, but the driver saw only that end was called
+			err = ctxErr
+		default:
+			err = errors.Join(ctxErr, err)
 		}
-		err = withContextError(ctxErr, err)
 	}
 	if err != nil {
 		return &phaseError{phase: ErrBegin, cause: err}
@@ -134,26 +138,20 @@ func (g *DefaultWrapper) runDetached(ctx context.Context, f func(ctx context.Con
 	return g.finish(tx, func() error {
 		err := f(txCtx)
 		if ctx.Err() != nil { // the caller has left: roll back even if f succeeded
-			return withContextError(ctx.Err(), err)
+			if errors.Is(err, ctx.Err()) {
+				return err
+			}
+			if err != nil { // nobody waits for this error, and it must not turn the cancellation into a failure
+				g.logger.Warn("sqltx: callback failed after its caller left", "operation", "transaction", "stage", "callback",
+					"reason", "callback_failed", "outcome", "failed", "error", err)
+			}
+			return ctx.Err()
 		}
 		if err == nil {
 			return txCtx.Err()
 		}
 		return err
 	})
-}
-
-// withContextError adds err to ctxErr, the error of a context that has ended. An
-// err that already matches ctxErr is returned unchanged.
-func withContextError(ctxErr, err error) error {
-	switch {
-	case err == nil:
-		return ctxErr
-	case errors.Is(err, ctxErr):
-		return err
-	default:
-		return errors.Join(ctxErr, err)
-	}
 }
 
 // finish runs f, commits tx if f succeeds and rolls it back otherwise.
