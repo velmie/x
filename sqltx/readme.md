@@ -85,8 +85,8 @@ caller's context ends:
   error. If the callback failed for another reason, its error is logged as the warning
   `sqltx: callback failed after its caller left`. A panic is still returned as a `*PanicError`.
 - If Begin fails for another reason just as the context ends, `ErrBegin` keeps both errors.
-- If `timeout` has expired, the transaction is rolled back. The result is the callback
-  error, or `context.DeadlineExceeded` if the callback returned nil.
+- If `timeout` has expired and the caller is still waiting, the transaction is rolled back.
+  The result is the callback error, or `context.DeadlineExceeded` if the callback returned nil.
 
 `timeout` covers Begin and the callback, but not the wait for a place and not Commit or
 Rollback. `database/sql` gives these two no context, so only the driver limits how long

@@ -28,8 +28,9 @@ type Connection interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-// Logger receives rollback failures as original error objects in the error
-// field. Implementations must redact sensitive application data before output.
+// Logger receives rollback failures, and callback errors of callers that have
+// left, as original error objects in the error field. Implementations must redact
+// sensitive application data before output.
 type Logger interface {
 	Warn(msg string, args ...any)
 }
