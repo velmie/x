@@ -134,25 +134,24 @@ func (g *DefaultWrapper) begin(ctx context.Context, opts *sql.TxOptions) (tx *sq
 
 	// When ctx ends, database/sql rolls back in the background. Close of the connection waits for
 	// that rollback, so the slot is not free before the transaction has ended.
-	ctx, cancel := context.WithCancel(ctx)
+	//
 	// Unlike DB.BeginTx, Conn.BeginTx does not try again when an idle connection turns out to be
-	// dead. Every such failure removes one idle connection from the pool, then a new one is opened.
-	for idle := g.db.Stats().Idle; ; idle-- {
+	// dead. Every such failure removes one from the pool. At least two retries, as in DB.BeginTx,
+	// cover connections that become idle and die after the count.
+	for retries := max(g.db.Stats().Idle, 2); ; retries-- {
 		conn, err := g.db.Conn(ctx)
 		if err != nil {
-			cancel()
 			return nil, nil, err
 		}
 		tx, err := conn.BeginTx(ctx, opts)
 		if err == nil {
 			return tx, func() {
-				cancel()         // ends a transaction that runtime.Goexit in the callback left open
-				_ = conn.Close() // fails only if the connection is already closed
+				_ = tx.Rollback() // ends a transaction that runtime.Goexit in the callback left open
+				_ = conn.Close()  // fails only if the connection is already closed
 			}, nil
 		}
 		_ = conn.Close()
-		if idle <= 0 || !errors.Is(err, driver.ErrBadConn) {
-			cancel()
+		if retries == 0 || !errors.Is(err, driver.ErrBadConn) {
 			return nil, nil, err
 		}
 	}

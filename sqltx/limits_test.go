@@ -218,10 +218,27 @@ func TestWithMaxTransactions_ReplacesDeadConnections(t *testing.T) {
 	runNext(t, wrapper)
 
 	server.begin = func(context.Context) error { return driver.ErrBadConn }
-	err := wrapper.WithTransaction(context.Background(), unexpected(t))
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	err := wrapper.WithTransaction(ctx, unexpected(t))
 	require.ErrorIs(t, err, driver.ErrBadConn)
 	server.begin = nil
 	runNext(t, wrapper)
+}
+
+// The only connection dies while a transaction waits for it.
+func TestWithMaxTransactions_ReplacesConnectionThatDiesWhileWaiting(t *testing.T) {
+	server := &fakeServer{}
+	wrapper, db := limitedWrapper(t, server, 1)
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(context.Background())
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- wrapper.WithTransaction(context.Background(), succeed) }()
+	require.Eventually(t, func() bool { return db.Stats().WaitCount == 1 }, testTimeout, time.Millisecond)
+	server.deadUpTo.Store(server.opened.Load())
+	require.NoError(t, conn.Close())
+	require.NoError(t, <-done)
 }
 
 func TestWithMaxTransactions_Stress(t *testing.T) {
@@ -274,11 +291,11 @@ func TestWithMaxTransactions_Stress(t *testing.T) {
 	require.EqualValues(t, limit, server.mostActive.Load(), "transactions at once")
 	require.Zero(t, server.active.Load())
 	require.NoError(t, db.Close())
-	require.Equal(t, server.opened.Load(), server.closed.Load(), "connections leaked")
 	// Goroutines that database/sql started may still be on their way out.
 	for deadline := time.Now().Add(testTimeout); runtime.NumGoroutine() > before; time.Sleep(time.Millisecond) {
 		require.True(t, time.Now().Before(deadline), "%d goroutines leaked", runtime.NumGoroutine()-before)
 	}
+	require.Equal(t, server.opened.Load(), server.closed.Load(), "connections leaked")
 }
 
 func TestWithMaxTransactions_RejectsNonPositiveLimit(t *testing.T) {

@@ -65,8 +65,9 @@ share it. A limit below the pool size leaves connections to queries outside tran
 - A nested call uses the slot of the outer transaction. Pass it the context of the
   callback: with another context it waits for a second slot, possibly forever.
 - Cancellation works as in `database/sql`. The only difference is that `WithTransaction`
-  returns, and frees its slot, after the driver has finished the rollback. If the rollback
-  loses the connection, `database/sql` can still be closing it at that moment.
+  returns, and frees its slot, after the driver has finished the rollback, however long
+  that takes. If the rollback loses the connection, `database/sql` can still be closing it
+  at that moment.
 
 The limit counts transactions of the client. A database can go on with a statement after
 its client has canceled it: `go-sql-driver/mysql` closes the connection, but MySQL keeps
