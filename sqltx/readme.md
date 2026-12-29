@@ -9,7 +9,7 @@ It offers a way to wrap and share transactions within a context, as well as retr
 - Supports nested transactions
 - Panic recovery within transactions
 - Returned transaction errors and structured rollback diagnostics
-- Optional limits on the number and duration of transactions
+- Optional limit on the number of transactions at once
 
 
 ## Usage
@@ -53,49 +53,24 @@ This function will:
 
 ### Limiting transactions
 
-Options of `NewDefaultWrapper` apply to all transactions of the wrapper. Create one
-wrapper for the pool and share it:
-
 ```go
-wrapper := sqltx.NewDefaultWrapper(db, logger,
-	sqltx.WithMaxTransactions(15),
-	sqltx.WithDetachedTransactions(10*time.Second),
-)
+wrapper := sqltx.NewDefaultWrapper(db, logger, sqltx.WithMaxTransactions(15))
 ```
 
-`WithMaxTransactions(limit)` runs at most `limit` transactions at once. Other calls
-wait until a transaction finishes or their context ends, and then return an error that
-matches `ErrBegin` and the context error. A nested call reuses the outer transaction
-and does not wait. Pass it the context of the callback: with another context it waits
-for a place of its own, possibly forever. Together with `WithDetachedTransactions`, a
-limit below the pool size leaves connections to queries outside transactions. Without that
-option, a canceled transaction can return its place slightly before its connection. With it,
-this can still happen when the context ends just as the transaction begins: the limit is then
-exceeded until that transaction is rolled back. Leave some connections spare.
+At most 15 transactions of this wrapper run at once. Create one wrapper for the pool and
+share it. A limit below the pool size leaves connections to queries outside transactions.
 
-`WithDetachedTransactions(timeout)` lets a transaction that has begun run on when the
-caller's context ends:
+- Other calls wait for a slot until their context ends. The error then matches `ErrBegin`
+  and the context error.
+- A nested call uses the slot of the outer transaction. Pass it the context of the
+  callback: with another context it waits for a second slot, possibly forever.
+- Cancellation works as in `database/sql`. The only difference is that `WithTransaction`
+  returns, and frees its slot, after the driver has finished the rollback. If the rollback
+  loses the connection, `database/sql` can still be closing it at that moment.
 
-- Until the transaction begins, the end of the caller's context interrupts the call as usual.
-- After that, the callback gets a context that keeps the caller's values and ends only
-  when `timeout` expires, even if the caller has a longer deadline. Pass this context to
-  every query. The whole callback runs to its end, including calls outside the database.
-- If the caller's context has ended when the callback returns, the transaction is rolled
-  back even if the callback succeeded, and `WithTransaction` returns the caller's context
-  error. If the callback failed for another reason, its error is logged as the warning
-  `sqltx: callback failed after its caller left`. A panic is still returned as a `*PanicError`.
-- If Begin fails for another reason just as the context ends, `ErrBegin` keeps both errors.
-- If `timeout` has expired and the caller is still waiting, the transaction is rolled back.
-  The result is the callback error, or `context.DeadlineExceeded` if the callback returned nil.
-
-`timeout` covers Begin and the callback, but not the wait for a place and not Commit or
-Rollback. `database/sql` gives these two no context, so only the driver limits how long
-they wait for the database. Set its network timeout, for example `readTimeout` in
-`go-sql-driver/mysql`. It must be longer than the slowest statement. Once the callback
-has started, `WithTransaction` returns, and frees its place, only after Commit or Rollback
-has finished.
-
-Both options panic if their argument is not positive.
+The limit counts transactions of the client. A database can go on with a statement after
+its client has canceled it: `go-sql-driver/mysql` closes the connection, but MySQL keeps
+waiting for a row lock until `innodb_lock_wait_timeout`. Limit such waits in the database.
 
 ### Distinguishing transaction failures
 
@@ -122,8 +97,7 @@ A commit failure is not proof that the transaction rolled back and is not, by
 itself, permission to retry the operation. A driver may report a failure after
 the server has committed the transaction.
 
-An error returned by the callback is passed through unchanged, unless the caller of a
-transaction with `WithDetachedTransactions` has left. Nested calls
+An error returned by the callback is passed through unchanged. Nested calls
 reuse the outer transaction without adding a Begin or Commit phase. If the
 callback itself returns an error containing a phase marker, that marker remains
 part of its error chain.
@@ -133,15 +107,15 @@ Begin errors are now wrapped. Consumers that compared `err == cause` must use
 unchanged.
 
 Cancellation is classified by the operation that observes it. A canceled
-`BeginTx` matches `ErrBegin`. By default, cancellation after Begin but before the callback
+`BeginTx` matches `ErrBegin`. Cancellation after Begin but before the callback
 returns `ctx.Err()` directly. A callback error stays unchanged. An error from
 Commit matches `ErrCommit`, including a context error or `sql.ErrTxDone` caused
 by cancellation racing with `database/sql` rollback.
 
 Rollback failures are logged once with `operation=transaction`, `stage=rollback`,
-the callback, panic or begin trigger, and the original error object in `error`.
-`sql.ErrTxDone`, `context.Canceled` and `context.DeadlineExceeded` mean the transaction
-already ended and are not logged as a new rollback failure. The callback error is still returned unchanged. A recovered
+the callback or panic trigger, and the original error object in `error`.
+`sql.ErrTxDone` means the transaction already ended and is not logged as a new
+rollback failure. The callback error is still returned unchanged. A recovered
 panic whose value implements `error` preserves that cause for `errors.Is/As`.
 The supplied logger must redact sensitive application data before output while
 retaining useful failure details. Begin and Commit failures are returned for the
