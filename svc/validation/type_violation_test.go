@@ -1,6 +1,7 @@
 package validation_test
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,27 +62,29 @@ type TypeNotes struct {
 }
 
 type typeRequest struct {
-	Quantity  int64               `json:"quantity"`
-	Price     float64             `json:"price"`
-	Active    bool                `json:"active"`
-	Lines     []typeLine          `json:"lines"`
-	Optional  *[]*typeLine        `json:"optional"`
-	Grid      [2][]int            `json:"grid"`
-	Audit     *typeAudit          `json:"audit"`
-	Code      typeCode            `json:"code"`
-	Image     []byte              `json:"image"`
-	Window    typeWindow          `json:"window"`
-	Anonymous typeAnonymousWindow `json:"anonymous"`
-	Limits    map[string]typeLine `json:"limits"`
-	Counts    map[string]int      `json:"counts"`
-	Quoted    int                 `json:"quoted,string"`
-	Amount    json.Number         `json:"amount"`
-	Created   time.Time           `json:"created"`
-	Dotted    int                 `json:"a.b"`
-	Lower     int                 `json:"twin"`
-	Upper     int                 `json:"TWIN"`
-	Extra     any                 `json:"extra"`
-	Label     fmt.Stringer        `json:"label"`
+	Quantity  int64                    `json:"quantity"`
+	Price     float64                  `json:"price"`
+	Active    bool                     `json:"active"`
+	Lines     []typeLine               `json:"lines"`
+	Optional  *[]*typeLine             `json:"optional"`
+	Grid      [2][]int                 `json:"grid"`
+	Audit     *typeAudit               `json:"audit"`
+	Code      typeCode                 `json:"code"`
+	Image     []byte                   `json:"image"`
+	Window    typeWindow               `json:"window"`
+	Anonymous typeAnonymousWindow      `json:"anonymous"`
+	Limits    map[string]typeLine      `json:"limits"`
+	Counts    map[string]int           `json:"counts"`
+	Quoted    int                      `json:"quoted,string"`
+	Amount    json.Number              `json:"amount"`
+	Created   time.Time                `json:"created"`
+	Dotted    int                      `json:"a.b"`
+	Lower     int                      `json:"twin"`
+	Upper     int                      `json:"TWIN"`
+	Extra     any                      `json:"extra"`
+	Label     fmt.Stringer             `json:"label"`
+	Text      encoding.TextUnmarshaler `json:"text"`
+	Pointer   *typeCode                `json:"pointer"`
 	Untagged  int
 	typeAudit
 	TypeNotes
@@ -113,6 +116,8 @@ func TestTypeViolation(t *testing.T) {
 		{name: "scalar for object", body: `{"audit":7}`, field: "audit", param: "object"},
 		{name: "array for map", body: `{"limits":[]}`, field: "limits", param: "object"},
 		{name: "number for text type", body: `{"code":5}`, field: "code", param: "string"},
+		{name: "number for a pointer to a text type", body: `{"pointer":5}`, field: "pointer", param: "string"},
+		{name: "number for time", body: `{"created":5}`, field: "created", param: "string", nested: true},
 		{name: "number for bytes", body: `{"image":5}`, field: "image", param: "string"},
 		{name: "untagged field", body: `{"Untagged":true}`, field: "Untagged", param: "integer"},
 		{name: "name in another case", body: `{"QUANTITY":"CANARY"}`, field: "quantity", param: "integer"},
@@ -164,6 +169,7 @@ func TestTypeViolationLeavesOtherErrors(t *testing.T) {
 		{name: "field in a map element", body: `{"limits":{"daily":{"quantity":"CANARY"}}}`},
 		{name: "interface", body: `{"extra":{"quantity":1e999}}`},
 		{name: "interface with methods", body: `{"label":5}`},
+		{name: "interface that decodes text", body: `{"text":5}`},
 		{name: "name with a dot", body: `{"a.b":"CANARY"}`},
 		{name: "number for a quoted integer", body: `{"quoted":5}`},
 		{name: "date format", body: `{"created":"CANARY"}`},
@@ -202,8 +208,8 @@ func TestTypeViolationIdentifiedBeforeGo127(t *testing.T) {
 		var input typeRequest
 		err := validation.DecodeJSON([]byte(want.body), &input, validator.New())
 		violation, ok := validation.TypeViolation(&input, err)
-		if ok && (violation.Field != want.field || violation.Param != want.param) {
-			t.Errorf("%s: violation = %#v; decoder: %v", want.body, violation, err)
+		if ok == reportsWholePath() || ok && (violation.Field != want.field || violation.Param != want.param) {
+			t.Errorf("%s: violation = %#v, %v; decoder: %v", want.body, violation, ok, err)
 		}
 	}
 }

@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/velmie/x/svc/apperror"
 )
@@ -17,13 +19,15 @@ import (
 // FieldNames("json"). Rule is apperror.RuleType. Param is the expected type:
 // string, integer, number, boolean, array or object. The rejected value is omitted.
 //
-// It returns false for other errors and when encoding/json does not identify the
-// field, for example in a map or in a type with its own UnmarshalJSON. Such a type
-// must not decode a type with root's name: their paths cannot be told apart.
+// It returns false for other errors, for a nil root, and when the field is not certain:
+// in a map, in a type with its own UnmarshalJSON except time.Time, or where names of
+// fields conflict.
+// A type with its own UnmarshalJSON must not decode a type with root's name: their
+// paths cannot be told apart.
 func TypeViolation(root any, err error) (apperror.Violation, bool) {
 	var none apperror.Violation
 	var mismatch *json.UnmarshalTypeError
-	if !errors.As(err, &mismatch) || mismatch.Field == "" || mismatch.Type == nil {
+	if root == nil || !errors.As(err, &mismatch) || mismatch == nil || mismatch.Type == nil {
 		return none, false
 	}
 	typ := indirectType(reflect.TypeOf(root))
@@ -31,11 +35,17 @@ func TypeViolation(root any, err error) (apperror.Violation, bool) {
 	if typ.Name() == "" || typ.Name() != mismatch.Struct {
 		return none, false
 	}
+	// Go 1.27 writes "/" and "~" in a name as "~1" and "~0", earlier versions do not.
+	if strings.Contains(mismatch.Field, "~") {
+		return none, false
+	}
+	// Field alone is not enough: it can have the name in another case, the Go name of an
+	// embedded struct (before Go 1.27), or a map key that looks like an element number.
 	path := ""
 	for _, segment := range strings.Split(mismatch.Field, ".") {
 		_, indexErr := strconv.Atoi(segment)
 		switch kind := typ.Kind(); {
-		case reflect.PointerTo(typ).Implements(reflect.TypeFor[json.Unmarshaler]()):
+		case jsonType(typ) == "":
 			return none, false
 		case kind == reflect.Struct:
 			field, ok := jsonField(typ, segment)
@@ -45,16 +55,21 @@ func TypeViolation(root any, err error) (apperror.Violation, bool) {
 			path = strings.TrimPrefix(path+"."+FieldNames("json")(field), ".")
 			typ = indirectType(field.Type)
 		case (kind == reflect.Slice || kind == reflect.Array) && indexErr == nil:
-			path += "[" + segment + "]"
 			typ = indirectType(typ.Elem())
+			if typ.Kind() == reflect.Struct {
+				// Without element numbers (before Go 1.27) it is a field of the element.
+				if _, named := jsonField(typ, segment); named {
+					return none, false
+				}
+			}
+			path += "[" + segment + "]"
 		default:
 			return none, false
 		}
 	}
 	expected := jsonType(typ)
 	// Another type means that the path stops before the rejected value. A rejected
-	// string where a string is expected has a wrong format, not a wrong type. An
-	// interface has no JSON type to name.
+	// string where a string is expected has a wrong format, not a wrong type.
 	if typ != indirectType(mismatch.Type) || expected == "" || expected == mismatch.Value {
 		return none, false
 	}
@@ -68,46 +83,58 @@ func indirectType(typ reflect.Type) reflect.Type {
 	return typ
 }
 
-// jsonField finds a field by its JSON name, or by the only name that differs in case.
-// It skips the ",string" option, with which the Go type is not the JSON type.
-func jsonField(typ reflect.Type, name string) (found reflect.StructField, ok bool) {
-	for _, field := range jsonFields(typ) {
-		declared := FieldNames("json")(field)
-		if !field.IsExported() || !strings.EqualFold(declared, name) || strings.Contains(field.Tag.Get("json"), ",string") {
-			continue
-		}
-		if declared == name {
-			return field, true
-		}
-		found, ok = field, found.Name == ""
-	}
-	return found, ok
-}
-
-// jsonFields lists the fields of a struct, then the fields of its embedded structs level by level.
-// reflect.VisibleFields hides a field that has the name of its embedded struct.
-func jsonFields(typ reflect.Type) (fields []reflect.StructField) {
-	seen := map[reflect.Type]bool{}
-	for owners := []reflect.Type{typ}; len(owners) > 0; owners = owners[1:] {
-		if seen[owners[0]] {
-			continue
-		}
-		seen[owners[0]] = true
-		for i := range owners[0].NumField() {
-			field := owners[0].Field(i)
-			if FieldNames("json")(field) == "" {
-				owners = append(owners, indirectType(field.Type))
-				continue
+// jsonField finds the only field that a path segment can mean: the least nested one with
+// exactly this JSON name, or else the only one whose name differs in case.
+// With the ",string" option the Go type is not the JSON type, so such a field is not found.
+func jsonField(typ reflect.Type, name string) (none reflect.StructField, ok bool) {
+	var exact, folded []reflect.StructField
+	seen := map[reflect.Type]bool{typ: true}
+	for level := []reflect.Type{typ}; len(level) > 0; {
+		hidden := len(exact) > 0
+		var embedded []reflect.Type
+		for _, owner := range level {
+			for i := range owner.NumField() {
+				field := owner.Field(i)
+				declared := FieldNames("json")(field)
+				start, _, dotted := strings.Cut(declared, ".")
+				switch {
+				case declared == "" && field.Name == name, dotted && strings.EqualFold(start, name):
+					return none, false // the segment can be an embedded struct or a part of a name
+				case declared == "":
+					if next := indirectType(field.Type); !seen[next] {
+						embedded = append(embedded, next)
+					}
+				case !field.IsExported():
+				case declared == name && !hidden:
+					exact = append(exact, field)
+				case strings.EqualFold(declared, name):
+					folded = append(folded, field)
+				}
 			}
-			fields = append(fields, field)
 		}
+		for _, next := range embedded {
+			seen[next] = true
+		}
+		level = embedded
 	}
-	return fields
+	found := exact
+	if len(found) == 0 {
+		found = folded
+	}
+	if len(found) != 1 || slices.Contains(strings.Split(found[0].Tag.Get("json"), ",")[1:], "string") {
+		return none, false
+	}
+	return found[0], true
 }
 
 // jsonType names the JSON type of a Go type, with the scalar names of DecodeQuery.
+// It is empty for an interface and, except time.Time, for a type with its own UnmarshalJSON.
 func jsonType(typ reflect.Type) string {
 	switch kind := typ.Kind(); {
+	case typ == reflect.TypeFor[time.Time]():
+		typ = reflect.TypeFor[string]()
+	case kind == reflect.Interface, reflect.PointerTo(typ).Implements(reflect.TypeFor[json.Unmarshaler]()):
+		return ""
 	case typ == reflect.TypeFor[json.Number]():
 		typ = reflect.TypeFor[float64]()
 	case queryTextType(typ), kind == reflect.Slice && typ.Elem().Kind() == reflect.Uint8:

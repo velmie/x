@@ -139,13 +139,21 @@ For `{"lines":[{"quantity":"2"}]}` the violation has the field
 `lines[0].quantity`, the rule `type` and the parameter `integer`. The path is the
 one that `Violations` gives for the same field. The parameter is the expected type:
 `string`, `integer`, `number`, `boolean`, `array` or `object`. A number that is out
-of range or has a fraction also violates `integer`. The rejected value is never included.
+of range violates `integer` or `number`, a fraction violates `integer`. The rejected
+value is never included.
 
 `TypeViolation` returns false for every other error. It also returns false for a
-type error whose field `encoding/json` does not identify: inside a map, an interface
-or a type with its own `UnmarshalJSON`, with the `,string` option, or with a dot in
-the name. Report these as an error of the whole body. Before Go 1.27 a field inside
-an array or a nested object is not named either.
+type error when the field is not certain:
+
+- inside a map, an interface or a type with its own `UnmarshalJSON`, except `time.Time`;
+- with the `,string` option;
+- when the name has a dot, `/` or `~`, or the path can also mean such a name;
+- when an element number is also the name of a field of that element;
+- when embedded structs have fields with equal names or the path can also mean an
+  embedded struct.
+
+Report these as an error of the whole body. Before Go 1.27 a field inside an array,
+a nested object or an embedded struct is usually not named either, nor is a `time.Time`.
 
 The destination must be a named struct type. A nested type with its own
 `UnmarshalJSON` must not decode a type of the same name, because then its error
