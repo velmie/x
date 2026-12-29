@@ -13,12 +13,16 @@ import (
 // from Shutdown. Retain failures occurring while this runtime is shutting down.
 type shutdownSpanExporter struct {
 	exporter sdktrace.SpanExporter
+	exports  context.Context
 	mu       sync.Mutex
 	stopping bool
 	failures []error
 }
 
 func (e *shutdownSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(e.exports, cancel)()
 	err := e.exporter.ExportSpans(ctx, spans)
 	if err != nil {
 		e.mu.Lock()
@@ -30,8 +34,8 @@ func (e *shutdownSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace
 	return err
 }
 
-func (e *shutdownSpanExporter) Shutdown(ctx context.Context) error {
-	return e.exporter.Shutdown(ctx)
+func (e *shutdownSpanExporter) Shutdown(context.Context) error {
+	return e.exporter.Shutdown(e.exports)
 }
 
 func (e *shutdownSpanExporter) startShutdown() {
@@ -50,6 +54,7 @@ func (e *shutdownSpanExporter) shutdownFailures() []error {
 // flush and a shutdown error when its final export also fails.
 type shutdownMetricExporter struct {
 	sdkmetric.Exporter
+	exports       context.Context
 	mu            sync.Mutex
 	stopping      bool
 	failures      []error
@@ -74,8 +79,9 @@ func (e *shutdownMetricExporter) startShutdown() {
 	e.mu.Unlock()
 }
 
-func (e *shutdownMetricExporter) Shutdown(ctx context.Context) error {
-	err := e.Exporter.Shutdown(context.WithoutCancel(ctx))
+func (e *shutdownMetricExporter) Shutdown(context.Context) error {
+	// The final export can use up the context of the reader, so do not pass it on.
+	err := e.Exporter.Shutdown(e.exports)
 	e.mu.Lock()
 	e.shutdownError = err
 	e.mu.Unlock()

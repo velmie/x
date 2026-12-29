@@ -40,10 +40,10 @@ func SetupService(ctx context.Context, cfg ServiceConfig, res *resource.Resource
 		return Open(ctx, RuntimeConfig{})
 	}
 	if cfg.BatchTimeout == 0 {
-		cfg.BatchTimeout = 100 * time.Millisecond
+		cfg.BatchTimeout = 5 * time.Second
 	}
 	if cfg.MetricInterval == 0 {
-		cfg.MetricInterval = time.Second
+		cfg.MetricInterval = time.Minute
 	}
 	if cfg.ExportTimeout == 0 {
 		cfg.ExportTimeout = time.Second

@@ -25,8 +25,6 @@ import (
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
-const defaultFlushTimeout = 2 * time.Second
-
 // ErrInvalidConfig identifies an invalid runtime or propagation configuration.
 var ErrInvalidConfig = errors.New("invalid telemetry configuration")
 
@@ -59,7 +57,9 @@ type RuntimeConfig struct {
 	BatchOptions []sdktrace.BatchSpanProcessorOption
 	// ReaderOptions configure the native periodic metric reader.
 	ReaderOptions []sdkmetric.PeriodicReaderOption
-	// FlushTimeout bounds each preliminary flush; zero selects two seconds. Negative values are invalid.
+	// FlushTimeout has no effect.
+	//
+	// Deprecated: The context passed to Shutdown bounds the whole stop.
 	FlushTimeout time.Duration
 }
 
@@ -80,7 +80,8 @@ type Runtime struct {
 	metrics      *sdkmetric.MeterProvider
 	traceExport  *shutdownSpanExporter
 	metricExport *shutdownMetricExporter
-	flushTimeout time.Duration
+	exports      context.Context // Ends when the context of Shutdown does.
+	stopExports  context.CancelFunc
 	shutdownOnce sync.Once
 	shutdownErr  error
 	output       *os.File
@@ -108,6 +109,7 @@ func Open(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		MeterProvider:  metricnoop.NewMeterProvider(),
 		Propagator:     propagator,
 	}
+	r.exports, r.stopExports = context.WithCancel(context.Background())
 	if !cfg.Enabled {
 		return r, nil
 	}
@@ -119,13 +121,6 @@ func Open(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	}
 	if cfg.NewMetricExporter != nil && cfg.PrometheusRegistry != nil {
 		return nil, fmt.Errorf("NewMetricExporter and PrometheusRegistry are mutually exclusive: %w", ErrInvalidConfig)
-	}
-	if cfg.FlushTimeout < 0 {
-		return nil, fmt.Errorf("FlushTimeout must be nonnegative: %w", ErrInvalidConfig)
-	}
-	r.flushTimeout = cfg.FlushTimeout
-	if r.flushTimeout == 0 {
-		r.flushTimeout = defaultFlushTimeout
 	}
 
 	var spanExporter sdktrace.SpanExporter
@@ -165,12 +160,14 @@ func Open(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	} else if metricExporter != nil {
 		r.metricExport = &shutdownMetricExporter{
 			Exporter: metricExporter,
+			exports:  r.exports,
 		}
 		reader = sdkmetric.NewPeriodicReader(r.metricExport, cfg.ReaderOptions...)
 	}
 	if spanExporter != nil {
 		r.traceExport = &shutdownSpanExporter{
 			exporter: spanExporter,
+			exports:  r.exports,
 		}
 		sampler := cfg.Sampler
 		if sampler == nil {
@@ -197,60 +194,22 @@ func Open(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	return r, nil
 }
 
-// Shutdown flushes and stops the owned pipelines exactly once. Each preliminary
-// flush is bounded by ctx and FlushTimeout. Final shutdown uses a context with
-// cancellation detached and waits for exporter work to finish, so Shutdown may
-// outlast ctx. Exporters and borrowed writers must eventually return. Concurrent
-// and repeated calls wait for the same completion and return the same result.
+// Shutdown flushes and stops the owned pipelines exactly once. ctx bounds the
+// whole call: when it is done, exports are canceled and the remaining telemetry
+// is lost. Traces and metrics stop concurrently, so one hung collector does not
+// use up the time of the other. Shutdown always waits for exporters to return,
+// so they must honor cancellation, and borrowed writers must not block.
+// Concurrent and repeated calls wait for the first one and return its result.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.shutdownOnce.Do(
 		func() {
-			if r.traceExport != nil {
-				r.traceExport.startShutdown()
-			}
-			if r.metricExport != nil {
-				r.metricExport.startShutdown()
-			}
-			var errs []error
-			if r.traces != nil {
-				flushCtx, cancel := context.WithTimeout(ctx, r.flushTimeout)
-				err := r.traces.ForceFlush(flushCtx)
-				cancel()
-				if err != nil {
-					errs = append(errs, fmt.Errorf("flush traces: %w", err))
-				}
-			}
-			if r.metrics != nil {
-				flushCtx, cancel := context.WithTimeout(ctx, r.flushTimeout)
-				err := r.metrics.ForceFlush(flushCtx)
-				cancel()
-				if err != nil {
-					errs = append(errs, fmt.Errorf("flush metrics: %w", err))
-				}
-			}
-			cleanupCtx := context.WithoutCancel(ctx)
-			if r.traces != nil {
-				if err := r.traces.Shutdown(cleanupCtx); err != nil {
-					errs = append(errs, fmt.Errorf("shutdown traces: %w", err))
-				}
-				for _, err := range r.traceExport.shutdownFailures() {
-					errs = append(errs, fmt.Errorf("export traces during shutdown: %w", err))
-				}
-			}
-			if r.metrics != nil {
-				if err := r.metrics.Shutdown(cleanupCtx); err != nil {
-					errs = append(errs, fmt.Errorf("shutdown metrics: %w", err))
-				}
-				if r.metricExport != nil {
-					exportFailures, exporterShutdownErr := r.metricExport.shutdownFailures()
-					for _, err := range exportFailures {
-						errs = append(errs, fmt.Errorf("export metrics during shutdown: %w", err))
-					}
-					if exporterShutdownErr != nil {
-						errs = append(errs, fmt.Errorf("shutdown metric exporter: %w", exporterShutdownErr))
-					}
-				}
-			}
+			defer context.AfterFunc(ctx, r.stopExports)()
+			var traceErr, metricErr error
+			var signals sync.WaitGroup
+			signals.Go(func() { traceErr = r.shutdownTraces(ctx) })
+			signals.Go(func() { metricErr = r.shutdownMetrics(ctx) })
+			signals.Wait()
+			errs := []error{traceErr, metricErr}
 			if r.output != nil {
 				if err := r.output.Close(); err != nil {
 					errs = append(errs, fmt.Errorf("close telemetry output: %w", err))
@@ -263,6 +222,53 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 		},
 	)
 	return r.shutdownErr
+}
+
+func (r *Runtime) shutdownTraces(ctx context.Context) error {
+	if r.traces == nil {
+		return nil
+	}
+	r.traceExport.startShutdown()
+	var errs []error
+	if err := r.traces.ForceFlush(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("flush traces: %w", err))
+	}
+	// If this context could end, the SDK would return while its worker still exports.
+	if err := r.traces.Shutdown(context.WithoutCancel(ctx)); err != nil {
+		errs = append(errs, fmt.Errorf("shutdown traces: %w", err))
+	}
+	for _, err := range r.traceExport.shutdownFailures() {
+		errs = append(errs, fmt.Errorf("export traces during shutdown: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Runtime) shutdownMetrics(ctx context.Context) error {
+	if r.metrics == nil {
+		return nil
+	}
+	if r.metricExport != nil {
+		r.metricExport.startShutdown()
+	}
+	var errs []error
+	// The flush waits for a periodic export in progress, which Shutdown cancels.
+	if err := r.metrics.ForceFlush(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("flush metrics: %w", err))
+	}
+	// The reader ignores its export timeout if the context has a deadline. r.exports has none.
+	if err := r.metrics.Shutdown(r.exports); err != nil {
+		errs = append(errs, fmt.Errorf("shutdown metrics: %w", err))
+	}
+	if r.metricExport != nil {
+		exportFailures, exporterShutdownErr := r.metricExport.shutdownFailures()
+		for _, err := range exportFailures {
+			errs = append(errs, fmt.Errorf("export metrics during shutdown: %w", err))
+		}
+		if exporterShutdownErr != nil {
+			errs = append(errs, fmt.Errorf("shutdown metric exporter: %w", exporterShutdownErr))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func closeSpanExporter(ctx context.Context, exporter sdktrace.SpanExporter) error {

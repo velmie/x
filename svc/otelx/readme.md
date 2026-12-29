@@ -39,12 +39,18 @@ defer cancel()
 return errors.Join(runErr, runtime.Shutdown(shutdownCtx))
 ```
 
-The `batch_timeout` (default `100ms`) controls span batch delay.
-`metric_interval` (default `1s`) controls periodic OTLP metric export and is
+The `batch_timeout` (default `5s`) controls span batch delay.
+`metric_interval` (default `60s`) controls periodic OTLP metric export and is
 unused in Prometheus mode, where scrapes drive collection, and
 `export_timeout` (default `1s`) bounds each span and metric export, the
 collector HTTP client, and the gRPC exporter. Zero uses the default and
 negative values are rejected.
+
+The first two defaults are those of the OpenTelemetry SDK. A killed process
+loses the telemetry recorded since the last export. Where signals must arrive
+quickly, for example in a local environment, set `OTELX_BATCH_TIMEOUT=100ms`
+and `OTELX_METRIC_INTERVAL=1s`. Every failed export reports an error, so short
+intervals also produce more errors while the collector is down.
 
 Use `ValidateServiceSetup(cfg.Telemetry, res)` to check the service configuration,
 resource identity, environment, and propagation without starting telemetry. It
@@ -121,11 +127,15 @@ defer cancel()
 return errors.Join(runErr, runtime.Shutdown(shutdownCtx))
 ```
 
-`Shutdown` uses the caller's context, capped by `FlushTimeout`, for each preliminary flush. It then detaches
-cancellation for final provider shutdown and waits for owned exporter work. This cooperative join can outlast the
-context. Exporters and borrowed writers must eventually return. Stop and join telemetry producers and the scrape server
-before calling it. Close borrowed files and transports afterwards. Do not shut down the exposed providers separately.
-Concurrent and repeated calls wait for the same result.
+`Shutdown` exports the buffered telemetry and stops the pipelines. Its context bounds the whole call. When the context is
+done, `Shutdown` cancels the exports in progress and loses the telemetry that is not exported yet, so pass a context with
+a deadline and not the canceled context of the application. Traces and metrics stop concurrently and share the deadline.
+
+`Shutdown` always waits for the exporters to return, so nothing writes to a borrowed file after it. A custom exporter
+must honor the cancellation of its context, and a borrowed writer must not block, otherwise `Shutdown` outlasts the
+deadline. Stop and join telemetry producers and the scrape server before calling it. Close borrowed files and transports
+afterwards. Do not shut down the exposed providers separately. Concurrent and repeated calls wait for the first one and
+return its result.
 
 For example, a service can assemble the configuration from an explicit resource, a propagation policy, and native
 exporter factories:
@@ -337,6 +347,9 @@ The profile creates only these instruments:
 | `http.server.request.duration` | Handler entry through return or unwind, in seconds |
 | `http.client.requests` | One `RoundTrip` invocation |
 | `http.client.request.duration` | `RoundTrip` entry through response headers or error, in seconds |
+
+Both histograms use the bucket boundaries of the OpenTelemetry HTTP semantic conventions, from 0.005 to 10 seconds. A
+service that calls `Open` can choose other boundaries with a `sdkmetric.View` in `Views`.
 
 Attributes are the fixed operation and route, normalized method, observed status, and bounded failure type where
 applicable. A transport error uses `transport_failed`; HTTP status 400 or higher sets client span status `remote_error`.

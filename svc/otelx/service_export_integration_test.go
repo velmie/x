@@ -204,7 +204,9 @@ func TestExportHTTPRedirectsAndAsyncFailure(t *testing.T) {
 	}
 	collector := newExportCollector(t, "http-trace")
 	collector.responseCode = 400
-	runtime, err := otelx.SetupService(t.Context(), withOutput(t, collector.config("http-trace")), exportResource())
+	cfg := withOutput(t, collector.config("http-trace"))
+	cfg.BatchTimeout = 10 * time.Millisecond
+	runtime, err := otelx.SetupService(t.Context(), cfg, exportResource())
 	if err != nil {
 		t.Fatal(err)
 	}
