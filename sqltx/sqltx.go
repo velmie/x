@@ -3,6 +3,7 @@ package sqltx
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"runtime"
 )
@@ -37,11 +38,16 @@ type Logger interface {
 type DefaultWrapper struct {
 	db     *sql.DB
 	logger Logger
+	slots  chan struct{} // nil without WithMaxTransactions
 }
 
 // NewDefaultWrapper is DefaultWrapper constructor
-func NewDefaultWrapper(db *sql.DB, logger Logger) *DefaultWrapper {
-	return &DefaultWrapper{db: db, logger: logger}
+func NewDefaultWrapper(db *sql.DB, logger Logger, opts ...WrapperOption) *DefaultWrapper {
+	g := &DefaultWrapper{db: db, logger: logger}
+	for _, opt := range opts {
+		opt(g)
+	}
+	return g
 }
 
 // WithTransaction runs f in a transaction or reuses the transaction in ctx.
@@ -66,10 +72,19 @@ func (g *DefaultWrapper) WithTransaction(ctx context.Context, f func(ctx context
 	for _, opt := range opts {
 		opt(txOpts)
 	}
-	tx, err := g.db.BeginTx(ctx, txOpts)
+	if g.slots != nil {
+		select {
+		case g.slots <- struct{}{}:
+			defer func() { <-g.slots }()
+		case <-ctx.Done():
+			return &phaseError{phase: ErrBegin, cause: ctx.Err()}
+		}
+	}
+	tx, closeConn, err := g.begin(ctx, txOpts)
 	if err != nil {
 		return &phaseError{phase: ErrBegin, cause: err}
 	}
+	defer closeConn()
 	c := context.WithValue(ctx, txKey{}, tx)
 
 	defer func() {
@@ -108,6 +123,38 @@ func (g *DefaultWrapper) WithTransaction(ctx context.Context, f func(ctx context
 		return &phaseError{phase: ErrCommit, cause: cErr}
 	}
 	return err
+}
+
+// begin starts a transaction. The caller must call closeConn after it has ended the transaction.
+func (g *DefaultWrapper) begin(ctx context.Context, opts *sql.TxOptions) (tx *sql.Tx, closeConn func(), err error) {
+	if g.slots == nil {
+		tx, err = g.db.BeginTx(ctx, opts)
+		return tx, func() {}, err
+	}
+
+	// When ctx ends, database/sql rolls back in the background. Close of the connection waits for
+	// that rollback, so the slot is not free before the transaction has ended.
+	//
+	// Unlike DB.BeginTx, Conn.BeginTx does not try again when an idle connection turns out to be
+	// dead. Every such failure removes one from the pool. At least two retries, as in DB.BeginTx,
+	// cover connections that become idle and die after the count.
+	for retries := max(g.db.Stats().Idle, 2); ; retries-- {
+		conn, err := g.db.Conn(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		tx, err := conn.BeginTx(ctx, opts)
+		if err == nil {
+			return tx, func() {
+				_ = tx.Rollback() // ends a transaction that runtime.Goexit in the callback left open
+				_ = conn.Close()  // fails only if the connection is already closed
+			}, nil
+		}
+		_ = conn.Close()
+		if retries == 0 || !errors.Is(err, driver.ErrBadConn) {
+			return nil, nil, err
+		}
+	}
 }
 
 func (g *DefaultWrapper) Connection(ctx context.Context) Connection {

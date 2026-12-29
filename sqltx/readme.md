@@ -9,6 +9,7 @@ It offers a way to wrap and share transactions within a context, as well as retr
 - Supports nested transactions
 - Panic recovery within transactions
 - Returned transaction errors and structured rollback diagnostics
+- Optional limit on the number of transactions at once
 
 
 ## Usage
@@ -49,6 +50,28 @@ This function will:
 * Handle panics and rollbacks gracefully.
 * Commit the transaction if no error returned.
 * Rollback the transaction if the callback returns an error.
+
+### Limiting transactions
+
+```go
+wrapper := sqltx.NewDefaultWrapper(db, logger, sqltx.WithMaxTransactions(15))
+```
+
+At most 15 transactions of this wrapper run at once. Create one wrapper for the pool and
+share it. A limit below the pool size leaves connections to queries outside transactions.
+
+- Other calls wait for a slot until their context ends. The error then matches `ErrBegin`
+  and the context error.
+- A nested call uses the slot of the outer transaction. Pass it the context of the
+  callback: with another context it waits for a second slot, possibly forever.
+- Cancellation works as in `database/sql`. The only difference is that `WithTransaction`
+  returns, and frees its slot, after the driver has finished the rollback, however long
+  that takes. If the rollback loses the connection, `database/sql` can still be closing it
+  at that moment.
+
+The limit counts transactions of the client. A database can go on with a statement after
+its client has canceled it: `go-sql-driver/mysql` closes the connection, but MySQL keeps
+waiting for a row lock until `innodb_lock_wait_timeout`. Limit such waits in the database.
 
 ### Distinguishing transaction failures
 
@@ -117,6 +140,8 @@ panic error.
 
 ### Change notes
 
+- `NewDefaultWrapper` accepts options. Existing calls keep their behavior. Only code that
+  uses the function as a value of its previous type needs a change.
 - Recovered panics now return `*sqltx.PanicError` while preserving the error text
   and wrapped cause.
 - The rollback warning message is now `sqltx: transaction rollback failed`.
